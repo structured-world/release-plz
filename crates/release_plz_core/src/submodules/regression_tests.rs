@@ -1,6 +1,11 @@
-use super::{check_out, declared_with_config, redact};
+use super::{SubmoduleCheckout, declared_with_config, redact};
 use crate::fs_utils::Utf8TempDir;
+use cargo_metadata::camino::Utf8Path;
 use git_cmd::Repo;
+
+fn check_out(release: &Utf8Path, current: &Utf8Path) -> anyhow::Result<()> {
+    super::check_out(release, current, SubmoduleCheckout::default())
+}
 
 fn record_link(repo: &Repo, name: &str, url: &str, commit: &str) {
     fs_err::write(
@@ -174,6 +179,7 @@ fn nested_local_checkout_respects_inherited_denial() {
         super::Counterpart::Related(current.directory()),
         Some("https://example.com/parent"),
         &super::TransportPolicy::from([("protocol.file.allow".into(), "never".into())]),
+        SubmoduleCheckout::Initialized,
     )
     .unwrap_err();
     assert!(

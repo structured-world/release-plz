@@ -8,6 +8,18 @@ use anyhow::Context;
 use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
 use tracing::{debug, warn};
 
+/// Which submodules to check out when reconstructing a git-only release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubmoduleCheckout {
+    /// Leave all submodule directories empty.
+    None,
+    /// Restore initialized submodules and try removed or relocated sources.
+    #[default]
+    Initialized,
+    /// Also try uninitialized submodules at every level.
+    All,
+}
+
 /// A submodule as a `.gitmodules` file declares it, keyed by its name.
 struct Declared {
     path: String,
@@ -60,20 +72,24 @@ struct Selected<'a> {
 /// checkout first, in case that is a mirror), are tried, as only the release
 /// knows whether it needs them: failing to fetch one only warns, since a
 /// release that needs it fails later with Cargo's error anyway. Those the
-/// working copy declares but leaves uninitialized stay so. Nested submodules
+/// working copy leaves uninitialized stay so unless `All` is set. Nested submodules
 /// follow the same rules against the working copy's checkout of the same
 /// repository. A mirror preserves that choice when the checked-out branch
 /// shares history with the release. With incomplete history, respect opt-outs
 /// without using unverified nested sources. No git configuration is written.
-pub(crate) fn check_out(release: &Utf8Path, working_copy: &Utf8Path) -> anyhow::Result<()> {
-    if !release.join(".gitmodules").try_exists()? {
+pub(crate) fn check_out(
+    release: &Utf8Path,
+    working_copy: &Utf8Path,
+    mode: SubmoduleCheckout,
+) -> anyhow::Result<()> {
+    if mode == SubmoduleCheckout::None || !release.join(".gitmodules").try_exists()? {
         return Ok(());
     }
     // A detached worktree no longer matches includeIf.onbranch. Read the
     // invoking checkout last and keep its rules for every nested clone.
     let mut policy = transport_policy(release)?;
     policy.extend(transport_policy(working_copy)?);
-    check_out_level(release, Counterpart::Related(working_copy), None, &policy)
+    check_out_level(release, Counterpart::Related(working_copy), None, &policy, mode)
 }
 
 type TransportPolicy = BTreeMap<String, String>;
@@ -107,6 +123,7 @@ fn check_out_level(
     working_copy: Counterpart<'_>,
     released_url: Option<&str>,
     policy: &TransportPolicy,
+    mode: SubmoduleCheckout,
 ) -> anyhow::Result<()> {
     let declared = declared(release)?;
     if declared.is_empty() {
@@ -129,13 +146,13 @@ fn check_out_level(
         _ => released_url,
     };
 
-    let (required, optional) = select_submodules(&declared, &current, working_copy, base);
+    let (required, optional) = select_submodules(&declared, &current, working_copy, base, mode);
     for submodule in &required {
-        check_out_tree(release, submodule, policy)?;
+        check_out_tree(release, submodule, policy, mode)?;
     }
     // Optional all the way down: whatever fails below one only warns.
     for submodule in &optional {
-        if let Err(error) = check_out_tree(release, submodule, policy) {
+        if let Err(error) = check_out_tree(release, submodule, policy, mode) {
             warn!("{error:?}");
         }
     }
@@ -146,6 +163,7 @@ fn check_out_tree(
     release: &Utf8Path,
     submodule: &Selected<'_>,
     policy: &TransportPolicy,
+    mode: SubmoduleCheckout,
 ) -> anyhow::Result<()> {
     check_out_submodule(release, submodule, policy)?;
     let restored = release.join(submodule.path);
@@ -159,7 +177,9 @@ fn check_out_tree(
         }) => {
             if !verify_history || shares_history(path, submodule.commit, &restored) {
                 Counterpart::Related(path)
-            } else if is_shallow(path)? || is_shallow(&restored)? {
+            } else if mode == SubmoduleCheckout::Initialized
+                && (is_shallow(path)? || is_shallow(&restored)?)
+            {
                 // A stale mirror and a depth-limited checkout can each lack the
                 // other's tip. Neither proves replacement or a common source.
                 Counterpart::OptOutsOnly(path)
@@ -174,6 +194,7 @@ fn check_out_tree(
         counterpart,
         submodule.released_url.as_deref(),
         policy,
+        mode,
     )
 }
 
@@ -280,6 +301,7 @@ fn select_submodules<'a>(
     current: &BTreeMap<String, (Declared, Option<String>)>,
     working_copy: Counterpart<'_>,
     base: Option<&str>,
+    mode: SubmoduleCheckout,
 ) -> (Vec<Selected<'a>>, Vec<Selected<'a>>) {
     let mut required = Vec::new();
     let mut optional = Vec::new();
@@ -305,19 +327,16 @@ fn select_submodules<'a>(
             }
             None => Ok(released_url.clone()),
         };
-        let optional_url = || {
-            released()
-                .inspect_err(|error| {
-                    warn!("cannot resolve release URL of submodule {name}: {error:#}");
-                })
-                .ok()
-        };
         let selected = |sources, released_url| Selected {
             name,
             path: &submodule.path,
             commit: &submodule.commit,
             sources,
             released_url,
+        };
+        let mut try_release_url = || match released() {
+            Ok(url) => optional.push(selected(vec![Source::Url(url.clone())], Some(url))),
+            Err(error) => warn!("cannot resolve release URL of submodule {name}: {error:#}"),
         };
         let matched = section_names
             .get(name.as_str())
@@ -329,22 +348,15 @@ fn select_submodules<'a>(
         }
         let (Counterpart::Related(dir), Some((current, configured))) = (working_copy, matched)
         else {
-            let Some(released) = optional_url() else {
-                continue;
-            };
-            optional.push(selected(
-                vec![Source::Url(released.clone())],
-                Some(released),
-            ));
+            try_release_url();
             continue;
         };
         let checkout = dir.join(&current.path);
         if !checkout.join(".git").exists() {
-            // Declared and left uninitialized: the user's choice of what is
-            // fetched, as `git submodule update` without `--init` leaves it.
-            // Fetching it anyway would cost every comparison a download that
-            // can be large or need credentials the run lacks.
-            if current.path != submodule.path {
+            // Only an explicit opt-in permits an extra download here.
+            if mode == SubmoduleCheckout::All {
+                try_release_url();
+            } else if current.path != submodule.path {
                 warn!(
                     "skipping release submodule {name} at {}: working copy at {} is uninitialized",
                     submodule.path, current.path
@@ -1134,7 +1146,7 @@ mod tests {
             &["worktree", "add", "-q", "--detach", release.as_str()],
         );
 
-        check_out(&release, &superproject).unwrap();
+        check_out(&release, &superproject, SubmoduleCheckout::Initialized).unwrap();
         assert!(victim.join("keep").exists(), "removed outside the metadata");
     }
 
