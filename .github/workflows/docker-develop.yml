@@ -15,7 +15,7 @@ jobs:
   build-and-push:
     name: Build and Push dev Docker Image
     if: github.repository == 'release-plz/release-plz'
-    uses: $/.github/workflows/docker-build.yml
+    uses: ./.github/workflows/docker-build.yml
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
