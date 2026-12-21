@@ -1,11 +1,11 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     sync::{Mutex, Once},
     thread,
 };
 
 use anyhow::Context as _;
-use cargo::util::VersionExt as _;
 use cargo_metadata::{
     Package, TargetKind,
     camino::{Utf8Path, Utf8PathBuf},
@@ -17,7 +17,6 @@ use git_cliff_core::{
     contributor::RemoteContributor,
 };
 use git_cmd::Repo;
-use next_version::NextVersion as _;
 use tracing::{debug, info, instrument, warn};
 
 use crate::{
@@ -33,7 +32,7 @@ use crate::{
     registry_packages::{PackagesCollection, RegistryPackage},
     semver_check::{self, SemverCheck},
     toml_compare,
-    version::NextVersionFromDiff as _,
+    version::{NextVersionFromDiff as _, patch_increment},
 };
 
 use super::{
@@ -55,6 +54,56 @@ struct PlannedUpdate<'a> {
     package: &'a Package,
     diff: Diff,
     version: Version,
+}
+
+fn workspace_version_and_members<'a>(
+    local_manifest_path: &Utf8Path,
+    workspace_packages: &'a [Package],
+) -> anyhow::Result<(Option<Version>, Vec<&'a Package>)> {
+    let (workspace_version, is_workspace_root) = {
+        let manifest = LocalManifest::try_new(local_manifest_path)?;
+        (
+            manifest.get_workspace_version(),
+            manifest.data.contains_key("workspace"),
+        )
+    };
+    let mut inheriting_packages = Vec::new();
+    // Skip version-inheritance checks only for a workspace root without
+    // workspace.package.version. A member manifest may inherit a version
+    // defined in the root, so keep scanning when given a member manifest.
+    if workspace_version.is_some() || !is_workspace_root {
+        for package in workspace_packages {
+            if LocalManifest::try_new(&package.manifest_path)?.version_is_inherited() {
+                inheriting_packages.push(package);
+            }
+        }
+    }
+    Ok((workspace_version, inheriting_packages))
+}
+
+fn align_workspace_versions(
+    planned_updates: &mut [PlannedUpdate<'_>],
+    workspace_version_pkgs: &HashSet<String>,
+    initial_workspace_version: Option<&Version>,
+) -> Option<Version> {
+    // A dependency-only release can raise the shared version after the
+    // initial commit-based calculation. Only activate it if an inheriting
+    // package is actually being released, preserving release_commits filtering.
+    let workspace_version = planned_updates
+        .iter()
+        .filter(|u| workspace_version_pkgs.contains(u.package.name.as_str()))
+        .map(|u| &u.version)
+        .max()
+        .map(|version| version.max(initial_workspace_version.unwrap_or(version)))
+        .cloned();
+    if let Some(version) = &workspace_version {
+        for update in planned_updates.iter_mut() {
+            if workspace_version_pkgs.contains(update.package.name.as_str()) {
+                update.version = version.clone();
+            }
+        }
+    }
+    workspace_version
 }
 
 impl Updater<'_> {
@@ -83,24 +132,8 @@ impl Updater<'_> {
             self.req.cargo_metadata(),
             crate::manifest_dir(local_manifest_path)?,
         )?;
-        let (workspace_version, is_workspace_root) = {
-            let manifest = LocalManifest::try_new(local_manifest_path)?;
-            (
-                manifest.get_workspace_version(),
-                manifest.data.contains_key("workspace"),
-            )
-        };
-        let mut inheriting_packages = Vec::new();
-        // Skip version-inheritance checks only for a workspace root without
-        // workspace.package.version. A member manifest may inherit a version
-        // defined in the root, so keep scanning when given a member manifest.
-        if workspace_version.is_some() || !is_workspace_root {
-            for package in &workspace_packages {
-                if LocalManifest::try_new(&package.manifest_path)?.version_is_inherited() {
-                    inheriting_packages.push(package);
-                }
-            }
-        }
+        let (workspace_version, inheriting_packages) =
+            workspace_version_and_members(local_manifest_path, &workspace_packages)?;
         let workspace_version_pkgs: HashSet<String> = inheriting_packages
             .iter()
             .map(|p| p.name.to_string())
@@ -112,9 +145,17 @@ impl Updater<'_> {
             &workspace_version_pkgs,
         )?;
         for (p, diff) in packages_diffs {
+            let config = self.req.get_package_config(&p.name);
+            // Inherited versions still propagate to dependents via inheriting_packages.
+            if !config.generic.dependent_update
+                && workspace_version_pkgs.contains(p.name.as_str())
+                && diff.registry_package_exists
+                && !diff.has_commits()
+            {
+                continue;
+            }
             let group_has_release_commit = || {
-                self.req
-                    .get_package_config(&p.name)
+                config
                     .version_group
                     .as_ref()
                     .is_some_and(|group| version_groups_with_release_commit.contains(group))
@@ -126,7 +167,9 @@ impl Updater<'_> {
                 info!("{}: no commit matches the `release_commits` regex", p.name);
                 // We need to update this package only if one of its dependencies has changed.
                 filtered_packages.insert(p.name.as_str());
-                packages_to_check_for_deps.push((p, diff));
+                if config.generic.dependent_update {
+                    packages_to_check_for_deps.push((p, diff));
+                }
                 continue;
             }
             let next_version = self.get_next_version(
@@ -145,7 +188,7 @@ impl Updater<'_> {
             // - Version changes.
             // - Package is new.
             // - Version was already bumped with pending unreleased commits so that we update the changelog.
-            let version_already_bumped = !diff.is_version_published && !diff.commits.is_empty();
+            let version_already_bumped = !diff.is_version_published && diff.has_commits();
             if next_version != current_version
                 || !diff.registry_package_exists
                 || version_already_bumped
@@ -155,7 +198,7 @@ impl Updater<'_> {
                     diff,
                     version: next_version,
                 });
-            } else {
+            } else if config.generic.dependent_update {
                 // We need to update this package only if one of its dependencies or the
                 // workspace version it inherits changes.
                 // This includes already bumped (unpublished) versions without new commits:
@@ -319,7 +362,7 @@ impl Updater<'_> {
                 let package_config = self.req.get_package_config(&p.name);
                 for pkg_to_include in &package_config.changelog_include {
                     if let Some(commits) = packages_commits.get(pkg_to_include) {
-                        diff.add_commits(commits);
+                        diff.include_commits(commits);
                     }
                 }
                 if diff.should_update_version()
@@ -332,9 +375,22 @@ impl Updater<'_> {
                     SEMVER_CHECK_LOG_ONCE.call_once(|| {
                         tracing::info!("Checking API compatibility with cargo-semver-checks...");
                     });
+                    let feature_sets = match package_config.semver_check_features() {
+                        Some(sets) => sets
+                            .iter()
+                            .cloned()
+                            .map(semver_check::Features::Only)
+                            .collect(),
+                        None => vec![semver_check::Features::published(
+                            p,
+                            package_config.publish_features(),
+                            package_config.publish_all_features(),
+                        )],
+                    };
                     let semver_check = semver_check::run_semver_check(
                         &package_path,
                         registry_package_path,
+                        &feature_sets,
                         semver_check_target_dir,
                     )
                     .context("error while running cargo-semver-checks")?;
@@ -436,23 +492,11 @@ impl Updater<'_> {
             .collect();
 
         loop {
-            // A dependency-only release can raise the shared version after the
-            // initial commit-based calculation. Only activate it if an inheriting
-            // package is actually being released, preserving release_commits filtering.
-            let workspace_version = planned_updates
-                .iter()
-                .filter(|u| workspace_version_pkgs.contains(u.package.name.as_str()))
-                .map(|u| &u.version)
-                .max()
-                .map(|version| version.max(initial_workspace_version.unwrap_or(version)))
-                .cloned();
-            if let Some(version) = &workspace_version {
-                for update in planned_updates.iter_mut() {
-                    if workspace_version_pkgs.contains(update.package.name.as_str()) {
-                        update.version = version.clone();
-                    }
-                }
-            }
+            let workspace_version = align_workspace_versions(
+                planned_updates,
+                workspace_version_pkgs,
+                initial_workspace_version,
+            );
             let mut changed_packages: Vec<(&Package, Version)> = planned_updates
                 .iter()
                 .map(|u| (u.package, u.version.clone()))
@@ -486,12 +530,10 @@ impl Updater<'_> {
                 };
                 let (change, version) = if !deps.is_empty() {
                     let deps: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
-                    let next_version = if !diff.is_version_published {
-                        p.version.clone()
-                    } else if p.version.is_prerelease() {
-                        p.version.increment_prerelease()
+                    let next_version = if diff.is_version_published {
+                        patch_increment(&p.version)
                     } else {
-                        p.version.increment_patch()
+                        p.version.clone()
                     };
                     (
                         format!(
@@ -518,6 +560,7 @@ impl Updater<'_> {
                     package: p,
                     diff: Diff {
                         commits: vec![Commit::new(NO_COMMIT_ID.to_string(), change)],
+                        included_commits: vec![],
                         semver_check: SemverCheck::Skipped,
                         ..diff.clone()
                     },
@@ -563,8 +606,8 @@ impl Updater<'_> {
         );
         let changelog_path = self.req.changelog_path(p);
         let old_changelog = old_changelogs.get_or_read(&changelog_path);
-        let update_result = self.update_result(
-            diff.commits,
+        let mut update_result = self.update_result(
+            diff.all_commits().cloned().collect(),
             version,
             p,
             diff.semver_check,
@@ -572,6 +615,15 @@ impl Updater<'_> {
             old_changelog,
         )?;
         if let Some(changelog) = &update_result.changelog {
+            // Library callers can use the built-in template without supplying
+            // a git-cliff config. Only take its latest notes if this file changed.
+            if self.req.workspace_changelog_path().is_some()
+                && self.req.changelog_req().changelog_config.is_none()
+                && old_changelog.current() != Some(changelog.as_str())
+            {
+                update_result.new_changelog_entry =
+                    changelog_parser::last_changes_from_str(changelog)?;
+            }
             old_changelog.update(changelog.clone());
         }
         Ok((p.clone(), update_result))
@@ -589,8 +641,8 @@ impl Updater<'_> {
         old_changelog: &OldChangelog,
     ) -> anyhow::Result<UpdateResult> {
         let repo_url = self.req.repo_url();
-        // Use registry_version as the previous version when available (version already
-        // bumped case), otherwise use package.version (normal case)
+        // Use registry_version as the previous version when available,
+        // otherwise use package.version (normal case)
         let previous_version = registry_version.as_ref().unwrap_or(&package.version);
         let changelog_repo = {
             let prev_tag = self
@@ -717,14 +769,8 @@ impl Updater<'_> {
             .transpose()?;
         // A workspace-only version bump may have no commits in this package's
         // paths. Recognize it before the walk so dependency updates preserve it.
-        if let Some((released_package, _)) = released
-            && package.version > released_package.package.version
-        {
-            info!(
-                "{}: local version ({}) > registry version ({}). Only changelog will be updated.",
-                package.name, package.version, released_package.package.version
-            );
-            diff.set_version_unpublished(released_package.package.version.clone());
+        if let Some((released_package, _)) = released {
+            set_registry_version(package, &released_package.package.version, diff);
         }
         let paths = PackagePaths::new(package_path, package)?;
         let max_analyze_commits = released
@@ -912,6 +958,28 @@ impl Updater<'_> {
             }
         };
         Ok(next_version)
+    }
+}
+
+/// Record the `released_version` of `package` in `diff` if the local version is
+/// newer or only differs from it in build metadata.
+fn set_registry_version(package: &Package, released_version: &Version, diff: &mut Diff) {
+    // Build metadata doesn't make a version newer (e.g. `1.0.0+b` isn't a
+    // bump of `1.0.0+a`), so compare precedence instead of using `Ord`.
+    match package.version.cmp_precedence(released_version) {
+        Ordering::Greater => {
+            info!(
+                "{}: local version ({}) > registry version ({}). Only changelog will be updated.",
+                package.name, package.version, released_version
+            );
+            diff.set_version_unpublished(released_version.clone());
+        }
+        // The released version with different build metadata: bump it, but keep
+        // the published version as the previous one for changelogs and summaries.
+        Ordering::Equal if package.version != *released_version => {
+            diff.registry_version = Some(released_version.clone());
+        }
+        Ordering::Equal | Ordering::Less => {}
     }
 }
 
@@ -1270,7 +1338,7 @@ mod tests {
         let commits: Vec<_> = commits.iter().map(Commit::to_cliff_commit).collect();
 
         assert_eq!(commits[1].remote.as_ref().unwrap().pr_number, Some(42));
-        assert!(get_contributors(&commits[..3]).is_empty());
+        assert_eq!(get_contributors(&commits[..3]), []);
 
         let contributors = get_contributors(&commits);
         let contributors: Vec<_> = contributors

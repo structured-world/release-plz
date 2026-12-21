@@ -41,6 +41,7 @@
         "custom_major_increment_regex": null,
         "custom_minor_increment_regex": null,
         "dependencies_update": null,
+        "dependent_update": null,
         "features_always_increment_minor": null,
         "git_only": null,
         "git_release_body": null,
@@ -68,7 +69,9 @@
         "release_always": null,
         "release_commits": null,
         "repo_url": null,
-        "semver_check": null
+        "semver_check": null,
+        "semver_check_features": null,
+        "workspace_changelog": null
       }
     }
   },
@@ -320,6 +323,14 @@
             "null"
           ]
         },
+        "dependent_update": {
+          "title": "Dependent Update",
+          "description": "Include this package in the update plan for dependency or inherited\nversion changes alone. Defaults to true, including in git-only mode.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "features_always_increment_minor": {
           "title": "Features Always Increment Minor Version",
           "description": "- If `true`, feature commits will always bump the minor version, even in 0.x releases.\n- If `false` (default), feature commits will only bump the minor version starting with 1.x releases.",
@@ -425,7 +436,7 @@
         },
         "publish_all_features": {
           "title": "Publish All Features",
-          "description": "If `true`, add the `--all-features` flag to the `cargo publish` command.",
+          "description": "If `true`, add the `--all-features` flag to the `cargo publish` command.\ncargo-semver-checks then checks all features, unless `semver_check_features` is set.",
           "type": [
             "boolean",
             "null"
@@ -441,7 +452,7 @@
         },
         "publish_features": {
           "title": "Publish Features",
-          "description": "If `[\"a\", \"b\", \"c\"]`, add the `--features=a,b,c` flag to the `cargo publish` command.",
+          "description": "If `[\"a\", \"b\", \"c\"]`, add the `--features=a,b,c` flag to the `cargo publish` command.\ncargo-semver-checks then checks the default features plus `a`, `b` and `c`,\nunless `publish_all_features` is `true` or `semver_check_features` is set.",
           "type": [
             "array",
             "null"
@@ -473,6 +484,21 @@
             "boolean",
             "null"
           ]
+        },
+        "semver_check_features": {
+          "title": "Semver Check Features",
+          "description": "Feature sets that cargo-semver-checks checks one by one, instead of the publish features.\nA set enables only its features. `default` enables the default features, if any.\nE.g. `[[], [\"default\"], [\"std\", \"serde\"]]`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "minItems": 1
         },
         "version_group": {
           "title": "Version group",
@@ -598,6 +624,14 @@
         "dependencies_update": {
           "title": "Dependencies Update",
           "description": "- If `true`, update all the dependencies in the Cargo.lock file by running `cargo update`.\n- If `false` or [`Option::None`], only update the workspace packages by running `cargo update --workspace`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dependent_update": {
+          "title": "Dependent Update",
+          "description": "Include this package in the update plan for dependency or inherited\nversion changes alone. Defaults to true, including in git-only mode.",
           "type": [
             "boolean",
             "null"
@@ -754,7 +788,7 @@
         },
         "publish_all_features": {
           "title": "Publish All Features",
-          "description": "If `true`, add the `--all-features` flag to the `cargo publish` command.",
+          "description": "If `true`, add the `--all-features` flag to the `cargo publish` command.\ncargo-semver-checks then checks all features, unless `semver_check_features` is set.",
           "type": [
             "boolean",
             "null"
@@ -770,7 +804,7 @@
         },
         "publish_features": {
           "title": "Publish Features",
-          "description": "If `[\"a\", \"b\", \"c\"]`, add the `--features=a,b,c` flag to the `cargo publish` command.",
+          "description": "If `[\"a\", \"b\", \"c\"]`, add the `--features=a,b,c` flag to the `cargo publish` command.\ncargo-semver-checks then checks the default features plus `a`, `b` and `c`,\nunless `publish_all_features` is `true` or `semver_check_features` is set.",
           "type": [
             "array",
             "null"
@@ -833,6 +867,29 @@
           "description": "Controls when to run cargo-semver-checks.\nIf unspecified, run cargo-semver-checks if the package is a library.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "semver_check_features": {
+          "title": "Semver Check Features",
+          "description": "Feature sets that cargo-semver-checks checks one by one, instead of the publish features.\nA set enables only its features. `default` enables the default features, if any.\nE.g. `[[], [\"default\"], [\"std\", \"serde\"]]`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "minItems": 1
+        },
+        "workspace_changelog": {
+          "title": "Workspace Changelog",
+          "description": "Write an additional summary of new entries grouped by package.\nUse a separate path relative to the workspace root.\nExample: `workspace_changelog = \"CHANGELOG.md\"`",
+          "type": [
+            "string",
             "null"
           ]
         }
