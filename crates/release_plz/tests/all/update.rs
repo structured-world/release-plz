@@ -1932,7 +1932,13 @@ fn git_only_update_skips_uninitialized_nested_submodules() {
     fs_err::remove_dir_all(&inner_dir).unwrap();
     release_then_fix(&repo);
 
-    assert_git_only_patch_release(&temp_dir, &repo);
+    let trace = temp_dir.path().join("git.trace");
+    git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_TRACE", &trace)
+        .assert()
+        .success();
+    assert_patch_version(&repo, "Cargo.toml");
+    assert_only_parent_checked_out(&trace);
 }
 
 /// A configured mirror of the same parent must preserve a nested opt-out.
@@ -1956,6 +1962,10 @@ fn git_only_update_skips_uninitialized_nested_submodules_on_a_mirror() {
         .arg("update")
         .assert()
         .success();
+    assert_only_parent_checked_out(&trace);
+}
+
+fn assert_only_parent_checked_out(trace: &Utf8Path) {
     let calls = fs_err::read_to_string(trace).unwrap();
     assert!(
         calls.contains("submodule update --checkout -- vendor/dep"),
@@ -2144,8 +2154,7 @@ fn git_only_update_reconstructs_submodules_from_the_released_repository() {
     repo.add_all_and_commit("chore: add dep").unwrap();
     repo.tag_lightweight("v0.1.0").unwrap();
 
-    // An unrelated history: it lacks the released commit.
-    let new = crate_repo(&temp_dir.path().join("new"), "dep", "");
+    let new = replace_dep_checkout(&temp_dir, &repo, &old);
     repo.git(&[
         "submodule",
         "set-url",
@@ -2153,18 +2162,6 @@ fn git_only_update_reconstructs_submodules_from_the_released_repository() {
         new.directory().as_str(),
     ])
     .unwrap();
-    let submodule = repo.directory().join("vendor/dep");
-    git_cmd::git_in_dir(
-        &submodule,
-        &[
-            ALLOW_FILE[0],
-            ALLOW_FILE[1],
-            "fetch",
-            new.directory().as_str(),
-        ],
-    )
-    .unwrap();
-    git_cmd::git_in_dir(&submodule, &["checkout", "FETCH_HEAD"]).unwrap();
     repo.add_all_and_commit("chore: replace dep repository")
         .unwrap();
     change_app(&repo);
@@ -2711,21 +2708,12 @@ fn git_only_update_reconstructs_submodules_whose_url_is_overridden() {
     repo.add_all_and_commit("chore: add dep").unwrap();
     repo.tag_lightweight("v0.1.0").unwrap();
 
-    // An unrelated history: it lacks the released commit.
-    let new = crate_repo(&temp_dir.path().join("new"), "dep", "");
-    repo.git(&["submodule", "deinit", "-f", "vendor/dep"])
-        .unwrap();
-    fs_err::remove_dir_all(repo.directory().join(".git/modules/vendor")).unwrap();
+    let new = replace_dep_checkout(&temp_dir, &repo, &old);
     repo.git(&[
         "config",
         "submodule.vendor/dep.url",
         new.directory().as_str(),
     ])
-    .unwrap();
-    git_cmd::git_in_dir(
-        repo.directory(),
-        &["clone", "-q", new.directory().as_str(), "vendor/dep"],
-    )
     .unwrap();
     change_app(&repo);
 
@@ -3037,6 +3025,7 @@ fn git_only_update_withholds_urls_rewritten_by_git() {
         .env("GIT_CONFIG_VALUE_1", "https://alias.invalid/")
         .env("GIT_ALLOW_PROTOCOL", "file:https")
         .env("LC_ALL", "C")
+        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
         .arg("update")
         .assert()
         .success()
@@ -3293,6 +3282,38 @@ fn drop_dependencies_of_b(dir: &Utf8Path) {
 /// Git configuration for the submodules of these tests, whose URLs are local
 /// paths that git refuses to clone by default.
 const ALLOW_FILE: [&str; 2] = ["-c", "protocol.file.allow=always"];
+
+/// Clone a distinct history so neither the checkout nor its mirror can supply the release.
+fn replace_dep_checkout(temp_dir: &Utf8TempDir, repo: &Repo, old: &Repo) -> Repo {
+    let new = crate_repo(
+        &temp_dir.path().join("new"),
+        "dep",
+        "description = \"replacement\"",
+    );
+    repo.git(&["submodule", "deinit", "-f", "vendor/dep"])
+        .unwrap();
+    fs_err::remove_dir_all(repo.directory().join(".git/modules/vendor")).unwrap();
+    git_cmd::git_in_dir(
+        repo.directory(),
+        &["clone", "-q", new.directory().as_str(), "vendor/dep"],
+    )
+    .unwrap();
+    let checkout = repo.directory().join("vendor/dep");
+    let released = old.current_commit_hash().unwrap();
+    let replacement = new.current_commit_hash().unwrap();
+    assert_ne!(released, replacement);
+    for path in [new.directory(), checkout.as_path()] {
+        assert_eq!(
+            git_cmd::git_in_dir(path, &["rev-parse", "HEAD"]).unwrap(),
+            replacement
+        );
+        assert!(
+            git_cmd::git_in_dir(path, &["cat-file", "-e", &released]).is_err(),
+            "{path} retained {released}"
+        );
+    }
+    new
+}
 
 /// Crate `name` in its own repository at `dir`, with `manifest` appended to
 /// its `Cargo.toml`.

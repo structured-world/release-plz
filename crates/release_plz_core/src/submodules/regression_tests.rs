@@ -267,15 +267,25 @@ fn a_mirror_does_not_redirect_a_removed_nested_module() {
 #[test]
 fn a_failed_optional_parent_preserves_the_required_childs_repository() {
     // The paths are siblings, but the section names overlap under Git's modules directory.
+    assert_required_repository_survives("group/child", "group");
+}
+
+#[test]
+fn an_optional_child_cannot_remove_the_required_parents_objects() {
+    // The failed clone targets the object store of a successful checkout.
+    assert_required_repository_survives("needed", "needed/objects");
+}
+
+fn assert_required_repository_survives(required: &str, optional: &str) {
     let dir = Utf8TempDir::new().unwrap();
-    let (release, current, dep) = checkout_pair(&dir, "group/child", "file:///missing/dep");
+    let (release, current, dep) = checkout_pair(&dir, required, "file:///missing/dep");
     let commit = dep.current_commit_hash().unwrap();
     release
         .git(&[
             "config",
             "-f",
             ".gitmodules",
-            "submodule.group.path",
+            &format!("submodule.{optional}.path"),
             "other",
         ])
         .unwrap();
@@ -285,7 +295,7 @@ fn a_failed_optional_parent_preserves_the_required_childs_repository() {
             "config",
             "-f",
             ".gitmodules",
-            "submodule.group.url",
+            &format!("submodule.{optional}.url"),
             missing.as_str(),
         ])
         .unwrap();
@@ -303,7 +313,11 @@ fn a_failed_optional_parent_preserves_the_required_childs_repository() {
 
     check_out(release.directory(), current.directory()).unwrap();
     assert_eq!(
-        git_cmd::git_in_dir(&dir.path().join("dep"), &["rev-parse", "HEAD"]).unwrap(),
+        git_cmd::git_in_dir(
+            &dir.path().join("dep"),
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )
+        .unwrap(),
         commit
     );
 }
