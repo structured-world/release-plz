@@ -63,6 +63,26 @@ async fn gitlab_mr_recovers_the_exact_release_after_an_unknown_outcome() {
     }
 }
 
+/// A custom template can add padding. Send and recover the same canonical title.
+#[tokio::test]
+async fn gitlab_mr_normalizes_the_title_before_create_and_recovery() {
+    let candidate = opened_mr();
+    let server = lost_response(201, json!([candidate])).await;
+    let mut pr = release_mr();
+    pr.title = format!("  {}  ", pr.title);
+    let result = gitlab_client(&server)
+        .open_pr_waiting_for_branch(&pr, &[Duration::ZERO], Some("abc"))
+        .await;
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests[..2] {
+        assert_eq!(
+            request.body_json::<serde_json::Value>().unwrap()["title"],
+            candidate["title"]
+        );
+    }
+    assert_eq!(result.unwrap().title, release_mr().title);
+}
+
 /// A lookup cannot establish ownership of a different tip or a fork's request.
 #[tokio::test]
 async fn gitlab_mr_leaves_uncertain_matches_untouched() {

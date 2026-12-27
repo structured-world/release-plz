@@ -613,7 +613,7 @@ impl GitClient {
             }),
             // Docs: https://docs.gitlab.com/api/merge_requests/#create-mr
             ForgeType::Gitlab => json!({
-                "title": pr.title,
+                "title": pr.title.trim(),
                 "description": pr.body,
                 "target_branch": pr.base_branch,
                 "source_branch": pr.branch,
@@ -713,18 +713,14 @@ impl GitClient {
             }
         };
 
-        // A moved branch would leave a rejected release in the next run's
-        // list of open requests. Close only the request this POST created.
-        if git_pr.head.sha != expected {
-            let mismatch = format!(
-                "merge request {} opened at {}, expected pushed commit {expected}",
-                git_pr.html_url, git_pr.head.sha
-            );
-            self.close_pr(git_pr.number)
-                .await
-                .with_context(|| format!("{mismatch}. Check the merge request before retrying"))?;
-            anyhow::bail!("{mismatch}. The merge request was closed");
-        }
+        // GitLab's state_event=close has no head precondition. A concurrent
+        // run could have corrected the request since the create response.
+        anyhow::ensure!(
+            git_pr.head.sha == expected,
+            "merge request {} opened at {}, expected pushed commit {expected}. Inspect the current head before retrying",
+            git_pr.html_url,
+            git_pr.head.sha
+        );
         Ok(git_pr)
     }
 
@@ -766,7 +762,7 @@ impl GitClient {
                 && candidate.target_branch == pr.base_branch
                 && mr.source_branch == pr.branch
                 && mr.sha == expected
-                && mr.title == pr.title
+                && mr.title == pr.title.trim()
                 && mr.description == pr.body
                 && candidate.draft == pr.draft,
             "cannot confirm the release at {} (head {})",
