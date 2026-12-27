@@ -31,9 +31,9 @@
     },
     "devDependencies": {
         "@docusaurus/module-type-aliases": "^3.6.1",
-        "markdownlint-cli": "^0.49.0",
-        "sharp": "0.35.5",
-        "tsx": "4.23.15"
+        "markdownlint-cli": "^0.50.0",
+        "sharp": "0.35.6",
+        "tsx": "4.23.16"
     },
     "browserslist": {
         "production": [
@@ -48,6 +48,24 @@
         ]
     },
     "engines": {
-        "node": ">=18.0"
+        "node": ">=22.12"
+    },
+    "overrides": {
+        "@docusaurus/core": {
+            "tinypool": "2.1.2"
+        },
+        "serialize-javascript": "7.1.5",
+        "css-what": "8.1.0",
+        "parse5": "8.1.1",
+        "websocket-driver": "0.8.3",
+        "postcss-selector-parser@^6.0.0": "7.1.7",
+        "markdownlint-cli": {
+            "js-yaml": "5.5.0",
+            "smol-toml": "1.9.1"
+        },
+        "katex@<0.18.2": "0.18.10",
+        "sockjs": {
+            "uuid": "11.1.1"
+        }
     }
 }

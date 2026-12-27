@@ -10,15 +10,14 @@ use cargo_metadata::{
 };
 use regex::Regex;
 
-use crate::{
-    ChangelogRequest, ForgeType, GitClient, GitForge, PackagePath as _, RepoUrl, fs_utils,
-};
+use crate::{ChangelogRequest, ForgeType, GitClient, GitForge, RepoUrl, fs_utils};
 
 use super::update_config::{PackageUpdateConfig, UpdateConfig};
 
 pub const DEFAULT_MAX_ANALYZE_COMMITS: u32 = 1000;
 
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct UpdateRequest {
     /// The manifest of the project you want to update.
     local_manifest: Utf8PathBuf,
@@ -52,6 +51,8 @@ pub struct UpdateRequest {
     /// Kind of git forge hosting the repository.
     forge_type: ForgeType,
     max_analyze_commits: Option<u32>,
+    /// Additional summary of new package entries, relative to the workspace root.
+    workspace_changelog_path: Option<Utf8PathBuf>,
 }
 
 impl UpdateRequest {
@@ -73,21 +74,18 @@ impl UpdateRequest {
             git: None,
             forge_type: ForgeType::Github,
             max_analyze_commits: None,
+            workspace_changelog_path: None,
         })
     }
 
+    #[must_use]
     pub fn changelog_path(&self, package: &Package) -> Utf8PathBuf {
         let config = self.get_package_config(&package.name);
-        config
-            .generic
-            .changelog_path
-            .map(|p| self.local_manifest.parent().unwrap().join(p))
-            .unwrap_or_else(|| {
-                package
-                    .package_path()
-                    .expect("can't determine package path")
-                    .join(crate::CHANGELOG_FILENAME)
-            })
+        crate::changelog_path(
+            package,
+            self.local_manifest.parent().unwrap(),
+            config.generic.changelog_path.as_deref(),
+        )
     }
 
     pub fn git_client(&self) -> anyhow::Result<Option<GitClient>> {
@@ -97,11 +95,13 @@ impl UpdateRequest {
             .transpose()
     }
 
+    #[must_use]
     pub fn max_analyze_commits(&self) -> u32 {
         self.max_analyze_commits
             .unwrap_or(DEFAULT_MAX_ANALYZE_COMMITS)
     }
 
+    #[must_use]
     pub fn cargo_metadata(&self) -> &Metadata {
         &self.metadata
     }
@@ -125,6 +125,7 @@ impl UpdateRequest {
         Self { forge_type, ..self }
     }
 
+    #[must_use]
     pub fn forge_type(&self) -> ForgeType {
         self.forge_type
     }
@@ -167,6 +168,7 @@ impl UpdateRequest {
         self
     }
 
+    #[must_use]
     pub fn get_package_config(&self, package: &str) -> PackageUpdateConfig {
         self.packages_config.get(package)
     }
@@ -178,6 +180,7 @@ impl UpdateRequest {
         }
     }
 
+    #[must_use]
     pub fn registry(&self) -> Option<&str> {
         self.registry.as_deref()
     }
@@ -211,10 +214,12 @@ impl UpdateRequest {
             .context("wrong local manifest path")
     }
 
+    #[must_use]
     pub fn local_manifest(&self) -> &Utf8Path {
         &self.local_manifest
     }
 
+    #[must_use]
     pub fn registry_manifest(&self) -> Option<&Utf8Path> {
         self.registry_manifest.as_deref()
     }
@@ -226,6 +231,7 @@ impl UpdateRequest {
         }
     }
 
+    #[must_use]
     pub fn should_update_dependencies(&self) -> bool {
         self.dependencies_update
     }
@@ -237,31 +243,48 @@ impl UpdateRequest {
         }
     }
 
+    #[must_use]
     pub fn allow_dirty(&self) -> bool {
         self.allow_dirty
     }
 
+    #[must_use]
     pub fn repo_url(&self) -> Option<&RepoUrl> {
         self.repo_url.as_ref()
     }
 
+    #[must_use]
     pub fn packages_config(&self) -> &PackagesConfig {
         &self.packages_config
     }
 
+    #[must_use]
     pub fn single_package(&self) -> Option<&str> {
         self.single_package.as_deref()
     }
 
+    #[must_use]
     pub fn changelog_req(&self) -> &ChangelogRequest {
         &self.changelog_req
     }
 
+    #[must_use]
     pub fn release_commits(&self) -> Option<&Regex> {
         self.release_commits.as_ref()
     }
 
+    pub(super) fn workspace_changelog_path(&self) -> Option<&Utf8Path> {
+        self.workspace_changelog_path.as_deref()
+    }
+
+    /// Write a summary in addition to the configured package changelogs.
+    pub fn with_workspace_changelog(mut self, path: Utf8PathBuf) -> Self {
+        self.workspace_changelog_path = Some(path);
+        self
+    }
+
     /// Determine if `git_only` mode should be used for a specific package.
+    #[must_use]
     pub fn should_use_git_only(&self, package_name: &str) -> bool {
         let pkg_config = self.get_package_config(package_name);
         pkg_config.git_only().unwrap_or(false)
@@ -269,6 +292,7 @@ impl UpdateRequest {
 
     /// Get the release tag name template for a specific package.
     /// Package-level config overrides workspace-level config.
+    #[must_use]
     pub fn get_package_tag_name(&self, package_name: &str) -> Option<String> {
         let pkg_config = self.get_package_config(package_name);
         pkg_config.generic.tag_name_template.clone()
@@ -285,22 +309,23 @@ pub struct PackagesConfig {
 }
 
 impl PackagesConfig {
-    fn get(&self, package_name: &str) -> PackageUpdateConfig {
+    pub(crate) fn get(&self, package_name: &str) -> PackageUpdateConfig {
         self.overrides
             .get(package_name)
             .cloned()
             .unwrap_or_else(|| self.default.clone().into())
     }
 
-    fn set_default(&mut self, config: UpdateConfig) {
+    pub(crate) fn set_default(&mut self, config: UpdateConfig) {
         self.default = config;
     }
 
-    fn set(&mut self, package_name: String, config: PackageUpdateConfig) {
+    pub(crate) fn set(&mut self, package_name: String, config: PackageUpdateConfig) {
         self.overrides.insert(package_name, config);
     }
 
+    #[must_use]
     pub fn overridden_packages(&self) -> HashSet<&str> {
-        self.overrides.keys().map(|s| s.as_str()).collect()
+        self.overrides.keys().map(String::as_str).collect()
     }
 }

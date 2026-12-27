@@ -2,6 +2,7 @@ use cargo_metadata::camino::Utf8PathBuf;
 use next_version::VersionUpdater;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct UpdateConfig {
     /// This path needs to be a relative path to the Cargo.toml of the project.
     /// I.e. if you have a workspace, it needs to be relative to the workspace root.
@@ -30,6 +31,20 @@ pub struct UpdateConfig {
     pub custom_major_increment_regex: Option<String>,
     /// Whether to use git tags instead of registry for determining package versions.
     pub git_only: Option<bool>,
+    /// Include dependency-only and inherited-version updates in the plan.
+    pub dependent_update: bool,
+    /// Features passed to `cargo publish`. Unless this is empty, `publish_all_features` is
+    /// `true` or `semver_check_features` is set, cargo-semver-checks enables the default
+    /// features plus the features of the package (not of its dependencies) that these values
+    /// enable.
+    pub publish_features: Vec<String>,
+    /// If `true`, `cargo publish` enables all features, and so does cargo-semver-checks
+    /// unless `semver_check_features` is set.
+    pub publish_all_features: bool,
+    /// If set, cargo-semver-checks checks each of these feature sets instead of the publish
+    /// features. A set enables only its features. `default` enables the default features,
+    /// if any.
+    pub semver_check_features: Option<Vec<Vec<String>>>,
 }
 
 /// Package-specific config
@@ -54,20 +69,39 @@ impl From<UpdateConfig> for PackageUpdateConfig {
 }
 
 impl PackageUpdateConfig {
+    #[must_use]
     pub fn semver_check(&self) -> bool {
         self.generic.semver_check
     }
 
+    #[must_use]
     pub fn should_update_changelog(&self) -> bool {
         self.generic.changelog_update
     }
 
+    #[must_use]
     pub fn should_publish(&self) -> bool {
         self.generic.publish
     }
 
+    #[must_use]
     pub fn git_only(&self) -> Option<bool> {
         self.generic.git_only
+    }
+
+    #[must_use]
+    pub fn publish_features(&self) -> &[String] {
+        &self.generic.publish_features
+    }
+
+    #[must_use]
+    pub fn publish_all_features(&self) -> bool {
+        self.generic.publish_all_features
+    }
+
+    #[must_use]
+    pub fn semver_check_features(&self) -> Option<&[Vec<String>]> {
+        self.generic.semver_check_features.as_deref()
     }
 }
 
@@ -84,6 +118,10 @@ impl Default for UpdateConfig {
             changelog_path: None,
             custom_minor_increment_regex: None,
             custom_major_increment_regex: None,
+            dependent_update: true,
+            publish_features: vec![],
+            publish_all_features: false,
+            semver_check_features: None,
         }
     }
 }
@@ -181,5 +219,11 @@ mod tests {
         let version = Version::new(1, 2, 3);
         let new_version = updater.increment(&version, commits);
         assert_eq!(new_version, Version::new(2, 0, 0));
+    }
+
+    #[test]
+    fn dependency_updates_are_enabled_by_default() {
+        // Git-only applications may depend on private, path-only libraries.
+        assert!(UpdateConfig::default().dependent_update);
     }
 }

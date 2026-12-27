@@ -112,15 +112,19 @@ impl ReconstructedWorkspace {
         })
     }
 
-    fn package(&self, package_name: &str) -> anyhow::Result<Package> {
-        cargo_utils::workspace_package(&self.released.metadata, package_name).cloned()
+    fn package(&self, package_name: &str) -> Option<&Package> {
+        let metadata = &self.released.metadata;
+        metadata.packages.iter().find(|package| {
+            package.name == package_name && metadata.workspace_members.contains(&package.id)
+        })
     }
 }
 
 /// Process a single `git_only` package: find its release tag and commit, reconstruct
 /// the workspace if it hasn't already been reconstructed, and return the package metadata.
 ///
-/// Returns `None` if no release tag is found (package will be treated as initial release).
+/// Returns `None` if no release tag is found or the package was not a workspace
+/// member at that tag (package will be treated as an initial release).
 #[instrument(skip_all, fields(package_name = %package.name))]
 fn process_git_only_package(
     package: &Package,
@@ -195,9 +199,17 @@ fn process_git_only_package(
 
     // Metadata paths point into the cached worktree. Any error aborts collection and drops
     // all reconstructed workspaces, so an unusable artifact cannot be reused.
-    let single_package = workspace.package(&package.name)?;
+    let Some(single_package) = workspace.package(&package.name) else {
+        // A shared tag can predate a newly added member. The reconstructed
+        // workspace is valid, but this package has no released baseline yet.
+        debug!(
+            "Package {} was not a workspace member at tag {release_tag}",
+            package.name
+        );
+        return Ok(None);
+    };
 
-    let registry_package = RegistryPackage::new(single_package, Some(release_commit))
+    let registry_package = RegistryPackage::new(single_package.clone(), Some(release_commit))
         .with_released_workspace(Arc::clone(&workspace.released));
     Ok(Some(registry_package))
 }
@@ -382,7 +394,9 @@ async fn collect_registry_packages(
                 package_name.to_string(),
                 RegistryPackage::new(
                     reg_pkg.package.clone(),
-                    reg_pkg.published_at_sha1().map(|s| s.to_string()),
+                    reg_pkg
+                        .published_at_sha1()
+                        .map(std::string::ToString::to_string),
                 ),
             );
         }
@@ -421,7 +435,8 @@ pub struct UpdateResult {
     pub semver_check: SemverCheck,
     pub new_changelog_entry: Option<String>,
     /// The last released/published version from the registry.
-    /// This is set when the local version was already bumped (higher than registry version).
+    /// This is set when the local version was already bumped (higher than registry version)
+    /// or only differs from it in build metadata.
     /// Used to generate correct version transitions in PR body (e.g., "0.1.0 -> 0.2.0")
     /// instead of just showing "0.2.0" when `previous_version == next_version`.
     pub registry_version: Option<Version>,
@@ -437,7 +452,7 @@ impl UpdateResult {
 }
 
 pub fn workspace_packages(metadata: &Metadata) -> anyhow::Result<Vec<Package>> {
-    cargo_utils::workspace_members(metadata).map(|members| members.collect())
+    cargo_utils::workspace_members(metadata).map(std::iter::Iterator::collect)
 }
 
 pub fn publishable_packages_from_manifest(
@@ -445,7 +460,7 @@ pub fn publishable_packages_from_manifest(
 ) -> anyhow::Result<Vec<Package>> {
     let metadata = cargo_utils::get_manifest_metadata(manifest.as_ref())?;
     cargo_utils::workspace_members(&metadata)
-        .map(|members| members.filter(|p| p.is_publishable()).collect())
+        .map(|members| members.filter(Publishable::is_publishable).collect())
 }
 
 pub trait Publishable {

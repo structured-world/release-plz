@@ -2,7 +2,502 @@ use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
 use git_cmd::Repo;
 use release_plz_core::fs_utils::Utf8TempDir;
 
-use crate::helpers::{assert_locked_versions, cmd::release_plz_cmd, locked_metadata};
+use crate::helpers::{
+    assert_cargo_semver_checks_is_installed, assert_locked_versions,
+    cmd::{cargo_cmd, release_plz_cmd},
+    locked_metadata,
+};
+
+/// A shared release tag predates a new, excluded test helper. Its absence
+/// must not prevent the existing application from receiving its patch release.
+#[test]
+fn git_only_shared_tag_allows_a_new_excluded_member() {
+    let (temp_dir, repo) = workspace_with_new_git_only_member("");
+    let mut cmd = release_plz_cmd(&temp_dir.path().join("target"));
+    cmd.current_dir(repo.directory()).arg("update");
+    let output = cmd.assert().success();
+    let summary = String::from_utf8_lossy(&output.get_output().stdout);
+    assert_locked_versions(repo.directory(), &[("app", "1.0.1"), ("support", "1.0.1")]);
+    assert!(!summary.contains("`support`"), "{summary}");
+    assert!(!repo.directory().join("support/CHANGELOG.md").exists());
+}
+
+/// A newly released member also lacks a historical package despite the
+/// shared tag. It joins the version group without aborting reconstruction.
+#[test]
+fn git_only_shared_tag_allows_a_new_released_member() {
+    let (temp_dir, repo) = workspace_with_new_git_only_member(
+        "\n[[package]]\nname = \"support\"\nrelease = true\nversion_group = \"product\"\n",
+    );
+    let mut cmd = release_plz_cmd(&temp_dir.path().join("target"));
+    cmd.current_dir(repo.directory()).arg("update");
+    cmd.assert().success();
+    assert_locked_versions(repo.directory(), &[("app", "1.0.1"), ("support", "1.0.1")]);
+    let changelog = fs_err::read_to_string(repo.directory().join("support/CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("## [1.0.1]"), "{changelog}");
+    assert!(changelog.contains("add local support"), "{changelog}");
+}
+
+/// Only a missing member is an initial release. Invalid historical workspace
+/// metadata must still abort the update rather than discard every baseline.
+#[test]
+fn git_only_shared_tag_rejects_an_invalid_historical_workspace() {
+    let (temp_dir, repo) = workspace_with_new_git_only_member("");
+    let manifest_path = repo.directory().join("Cargo.toml");
+    let mut manifest: toml_edit::DocumentMut = fs_err::read_to_string(&manifest_path)
+        .unwrap()
+        .parse()
+        .unwrap();
+    manifest["workspace"]["package"]["version"] = toml_edit::value("1.0.1");
+    let valid_manifest = manifest.to_string();
+    manifest["workspace"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push("missing");
+    fs_err::write(&manifest_path, manifest.to_string()).unwrap();
+    repo.add_all_and_commit("chore: record an invalid historical workspace")
+        .unwrap();
+    repo.tag_lightweight("v1.0.1").unwrap();
+    fs_err::write(&manifest_path, valid_manifest).unwrap();
+    generate_lockfile(repo.directory());
+    repo.add_all_and_commit("fix: repair the current workspace")
+        .unwrap();
+
+    let mut cmd = release_plz_cmd(&temp_dir.path().join("target"));
+    cmd.current_dir(repo.directory()).arg("update");
+    let output = cmd.assert().failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).replace('\\', "/");
+    assert!(
+        stderr.contains("get cargo metadata for worktree"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("missing/Cargo.toml"), "{stderr}");
+}
+
+fn workspace_with_new_git_only_member(member_config: &str) -> (Utf8TempDir, Repo) {
+    let configuration = format!(
+        "[workspace]\ngit_only = true\npublish = false\nsemver_check = false\nrelease = false\ngit_tag_name = \"v{{{{ version }}}}\"\n\n[[package]]\nname = \"app\"\nrelease = true\nversion_group = \"product\"\n{member_config}"
+    );
+    let (temp_dir, repo) = init_workspace(
+        &[("app", "version.workspace = true\n")],
+        "\n[workspace.package]\nversion = \"1.0.0\"\n",
+        &configuration,
+    );
+    repo.git(&["remote", "add", "origin", "https://github.com/test/project"])
+        .unwrap();
+    repo.tag_lightweight("v1.0.0").unwrap();
+
+    let manifest_path = repo.directory().join("Cargo.toml");
+    let mut manifest: toml_edit::DocumentMut = fs_err::read_to_string(&manifest_path)
+        .unwrap()
+        .parse()
+        .unwrap();
+    manifest["workspace"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push("support");
+    fs_err::write(&manifest_path, manifest.to_string()).unwrap();
+    let support = repo.directory().join("support");
+    fs_err::create_dir_all(support.join("src")).unwrap();
+    fs_err::write(
+        support.join("Cargo.toml"),
+        "[package]\nname = \"support\"\nversion.workspace = true\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs_err::write(support.join("src/lib.rs"), "pub fn support() {}\n").unwrap();
+    let app_manifest = repo.directory().join("app/Cargo.toml");
+    let mut app: toml_edit::DocumentMut = fs_err::read_to_string(&app_manifest)
+        .unwrap()
+        .parse()
+        .unwrap();
+    app["dev-dependencies"]["support"]["path"] = toml_edit::value("../support");
+    fs_err::write(app_manifest, app.to_string()).unwrap();
+    generate_lockfile(repo.directory());
+    repo.add_all_and_commit("fix: add local support").unwrap();
+    (temp_dir, repo)
+}
+
+/// A tracked lockfile upgrade must retain its breaking-change marker even
+/// when an earlier source change already keeps the package in the release.
+#[test]
+fn a_tracked_lockfile_upgrade_keeps_its_breaking_change_marker() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let project = temp_dir.path().join("project");
+    let registry = temp_dir.path().join("registry");
+    for root in [&project, &registry] {
+        fs_err::create_dir_all(root.join("src")).unwrap();
+        fs_err::create_dir_all(root.join("vendor/helper/src")).unwrap();
+        fs_err::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\nexclude = [\"vendor\"]\n\n[workspace]\nmembers = [\".\"]\nexclude = [\"vendor/helper\"]\n\n[dependencies]\nhelper = { version = \"1\", path = \"vendor/helper\" }\n",
+        )
+        .unwrap();
+        fs_err::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs_err::write(
+            root.join("vendor/helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs_err::write(
+            root.join("vendor/helper/src/lib.rs"),
+            "pub fn helper() {}\n",
+        )
+        .unwrap();
+        generate_lockfile(root);
+    }
+    fs_err::write(
+        project.join("release-plz.toml"),
+        "[workspace]\nsemver_check = false\n",
+    )
+    .unwrap();
+    let repo = Repo::init(&project);
+    repo.git(&["remote", "add", "origin", "https://github.com/test/project"])
+        .unwrap();
+    repo.tag_lightweight("app-v1.0.0").unwrap();
+    fs_err::write(
+        project.join("src/main.rs"),
+        "fn main() { let _value = 1; }\n",
+    )
+    .unwrap();
+    repo.add_all_and_commit("fix: update application source")
+        .unwrap();
+    // The vendored dependency is excluded from the root package archive, so
+    // Cargo.lock is the only packaged file touched by this dependency upgrade.
+    fs_err::write(
+        project.join("vendor/helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"1.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    generate_lockfile(&project);
+    repo.add_all_and_commit("feat!: upgrade locked helper")
+        .unwrap();
+
+    workspace_update_command(&temp_dir, &repo)
+        .assert()
+        .success();
+    assert_locked_versions(&project, &[("app", "2.0.0"), ("helper", "1.1.0")]);
+    let changelog = fs_err::read_to_string(project.join("CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("upgrade locked helper"), "{changelog}");
+    assert!(
+        changelog.contains("update application source"),
+        "{changelog}"
+    );
+}
+
+/// A symlinked temporary directory must not make package-file filtering
+/// retain a clean merge and incorrectly apply its breaking-change marker.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_temporary_directory_does_not_release_a_clean_merge() {
+    let (temp_dir, repo) = workspace_with_clean_merge(|repo| {
+        // Keep Cargo's member lockfile resolvable to isolate path normalization.
+        fs_err::copy(
+            repo.directory().join("Cargo.lock"),
+            repo.directory().join("app/Cargo.lock"),
+        )
+        .unwrap();
+        repo.add_all_and_commit("chore: retain the package lockfile")
+            .unwrap();
+    });
+    let alias = temp_dir.path().join("alias");
+    fs_err::os::unix::fs::symlink(temp_dir.path(), &alias).unwrap();
+    let mut cmd = workspace_update_command(&temp_dir, &repo);
+    cmd.env("TMPDIR", &alias).env(
+        "RELEASE_PLZ_LOG",
+        "release_plz_core::command::update::updater=debug",
+    );
+    let output = cmd.assert().success();
+    let summary = String::from_utf8_lossy(&output.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        summary.contains("`app`: 1.0.0 -> 1.0.1"),
+        "{summary}\n{stderr}"
+    );
+    assert_locked_versions(repo.directory(), &[("app", "1.0.1")]);
+    let changelog = fs_err::read_to_string(repo.directory().join("app/CHANGELOG.md")).unwrap();
+    assert!(!changelog.contains("merge feature"), "{changelog}");
+}
+
+/// Cargo's virtual member lockfile is not an on-disk package file. Its
+/// absence must not retain a clean merge with a breaking-change marker.
+#[test]
+fn a_generated_member_lockfile_does_not_release_a_clean_merge() {
+    let (temp_dir, repo) = workspace_with_clean_merge(|_| {});
+    let canonical_temp = fs_err::canonicalize(temp_dir.path()).unwrap();
+    let mut cmd = workspace_update_command(&temp_dir, &repo);
+    cmd.env("TMPDIR", canonical_temp).env(
+        "RELEASE_PLZ_LOG",
+        "release_plz_core::command::update::updater=debug",
+    );
+    let output = cmd.assert().success();
+    let summary = String::from_utf8_lossy(&output.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        summary.contains("`app`: 1.0.0 -> 1.0.1"),
+        "{summary}\n{stderr}"
+    );
+    assert_locked_versions(repo.directory(), &[("app", "1.0.1")]);
+    let changelog = fs_err::read_to_string(repo.directory().join("app/CHANGELOG.md")).unwrap();
+    assert!(!changelog.contains("merge feature"), "{changelog}");
+}
+
+fn workspace_with_clean_merge(configure: impl FnOnce(&Repo)) -> (Utf8TempDir, Repo) {
+    let (temp_dir, repo) = released_workspace(
+        &[("app", "version = \"1.0.0\"\n")],
+        "",
+        "[workspace]\nsemver_check = false\n",
+    );
+    configure(&repo);
+    repo.checkout_new_branch("feature").unwrap();
+    change_package(&repo, "app", "fix: import a feature");
+    repo.checkout_head().unwrap();
+    fs_err::write(repo.directory().join("app/src/main.rs"), "fn main() {}\n").unwrap();
+    repo.add_all_and_commit("fix: add a binary").unwrap();
+    repo.git(&["merge", "--no-ff", "-m", "feat!: merge feature", "feature"])
+        .unwrap();
+    (temp_dir, repo)
+}
+
+#[test]
+fn semver_check_preserves_explicit_default_target_directory() {
+    for variable in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+        let (_temp_dir, repo) = update_with_removed_function(|repo, cmd| {
+            cmd.env(variable, repo.directory().join("target"));
+        });
+
+        // Even when it matches Cargo's default, an explicit target directory
+        // must retain the rustdoc build artifacts for reuse on the next run.
+        assert!(
+            repo.directory().join("target/doc/one.json").exists(),
+            "{variable}"
+        );
+    }
+}
+
+#[test]
+fn semver_check_preserves_target_directory_from_cargo_config() {
+    let (_temp_dir, repo) = update_with_removed_function(|repo, _| {
+        let cargo_dir = repo.directory().join(".cargo");
+        fs_err::create_dir(&cargo_dir).unwrap();
+        fs_err::write(
+            cargo_dir.join("config.toml"),
+            "[build]\ntarget-dir = \"custom\"\n",
+        )
+        .unwrap();
+    });
+
+    // Unlike the target directory variables, `build.target-dir` is only visible in
+    // the cargo metadata, and it must retain the rustdoc build artifacts all the same.
+    assert!(repo.directory().join("custom/doc/one.json").exists());
+}
+
+#[test]
+fn semver_check_builds_in_a_temporary_target_directory_by_default() {
+    // Without a configured target directory, release-plz picks one per package.
+    let (temp_dir, _repo) = update_with_removed_function(|_, _| {});
+
+    // Without a temporary target directory, cargo-semver-checks would build the
+    // baseline in `registry/target`, the default target directory of its workspace.
+    assert!(!temp_dir.path().join("registry/target").exists());
+}
+
+/// Runs `release-plz update` with semver checks after a `fix:` commit to `one`,
+/// whose published version has a public function missing from the local one.
+/// The target directory variables are removed, so `configure` decides the target
+/// directory. It runs before the commit, as release-plz rejects uncommitted changes.
+fn update_with_removed_function(
+    configure: impl FnOnce(&Repo, &mut assert_cmd::Command),
+) -> (Utf8TempDir, Repo) {
+    assert_cargo_semver_checks_is_installed();
+    let (temp_dir, repo) = released_workspace(
+        &[("one", "version = \"1.0.0\"\n")],
+        "",
+        "[workspace]\nsemver_check = true\n",
+    );
+    fs_err::write(
+        temp_dir.path().join("registry/one/src/lib.rs"),
+        "pub fn removed() {}\n",
+    )
+    .unwrap();
+    let mut cmd = workspace_update_command(&temp_dir, &repo);
+    cmd.env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR");
+    configure(&repo, &mut cmd);
+    change_package(&repo, "one", "fix: update library");
+
+    cmd.assert().success();
+
+    // The current and the baseline version have the same name and version, so they
+    // write the same rustdoc JSON file in the shared target directory. The `fix`
+    // commit bumps the major version only if the removed function is still detected.
+    assert_locked_versions(repo.directory(), &[("one", "2.0.0")]);
+    (temp_dir, repo)
+}
+
+#[test]
+fn semver_check_uses_publish_features() {
+    assert_cargo_semver_checks_is_installed();
+    let removed_functions = [
+        "default_feature",
+        "listed_feature",
+        "unlisted_feature",
+        "internal_feature",
+        "optional_dependency",
+    ];
+    for (release_plz_toml, expected_reported) in [
+        // Values can hold several features, qualified with the package name. `two?/x`
+        // doesn't enable the optional dependency, so `optional_dependency` stays hidden.
+        (
+            "publish_features = [\"one/listed two?/x\"]\n",
+            &["default_feature", "listed_feature"][..],
+        ),
+        // Unlike `two?/x`, `two/x` enables `two`, so cargo-semver-checks must get the `two`
+        // feature, as it can't enable features of dependencies. `one?/listed` enables
+        // `listed`, because cargo ignores the `?` after the name of the package itself.
+        (
+            "publish_features = [\"two/x\", \"one?/listed\"]\n",
+            &["default_feature", "listed_feature", "optional_dependency"],
+        ),
+        // `cargo publish --all-features` also enables the unlisted features, including
+        // `_internal`, which cargo-semver-checks doesn't enable by default.
+        (
+            "publish_features = [\"listed\"]\n[[package]]\nname = \"one\"\npublish_all_features = true\n",
+            &removed_functions,
+        ),
+    ] {
+        let (temp_dir, repo) = released_workspace(
+            &[
+                (
+                    "one",
+                    "version = \"1.0.0\"\n\
+                     [dependencies]\n\
+                     two = { path = \"../two\", version = \"1.0.0\", optional = true }\n\
+                     [features]\n\
+                     default = [\"std\"]\n\
+                     std = []\n\
+                     listed = []\n\
+                     unlisted = []\n\
+                     _internal = []\n",
+                ),
+                ("two", "version = \"1.0.0\"\n[features]\nx = []\n"),
+            ],
+            "",
+            &format!("[workspace]\nsemver_check = true\n{release_plz_toml}"),
+        );
+        // The published version has a function behind each kind of feature, and the
+        // `fix` commit removes all of them.
+        fs_err::write(
+            temp_dir.path().join("registry/one/src/lib.rs"),
+            "#[cfg(feature = \"std\")]\npub fn default_feature() {}\n\
+             #[cfg(feature = \"listed\")]\npub fn listed_feature() {}\n\
+             #[cfg(feature = \"unlisted\")]\npub fn unlisted_feature() {}\n\
+             #[cfg(feature = \"_internal\")]\npub fn internal_feature() {}\n\
+             #[cfg(feature = \"two\")]\npub fn optional_dependency() {}\n",
+        )
+        .unwrap();
+        change_package(&repo, "one", "fix: remove functions");
+
+        let output = run_workspace_update(&temp_dir, &repo, None);
+
+        // cargo-semver-checks reports a removed function only if it enabled its feature,
+        // like `cargo publish` does with the configured features.
+        for function in removed_functions {
+            assert_eq!(
+                output.contains(&format!("function one::{function},")),
+                expected_reported.contains(&function),
+                "{function} with config:\n{release_plz_toml}\noutput:\n{output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn semver_check_checks_each_configured_feature_set() {
+    assert_cargo_semver_checks_is_installed();
+    let (temp_dir, repo) = released_workspace(
+        &[
+            (
+                "one",
+                "version = \"1.0.0\"\n\
+                 [features]\n\
+                 default = [\"std\"]\n\
+                 std = []\n\
+                 serde = []\n\
+                 extra = []\n",
+            ),
+            // Unlike `one`, `two` has no default features, and `extra` isn't in the
+            // workspace set. cargo-semver-checks' heuristic would enable it, though.
+            ("two", "version = \"1.0.0\"\n[features]\nextra = []\n"),
+        ],
+        "",
+        // `two` inherits the workspace set, while `one` overrides it with its own sets.
+        "[workspace]\n\
+         semver_check = true\n\
+         semver_check_features = [[\"default\"]]\n\
+         [[package]]\n\
+         name = \"one\"\n\
+         publish_features = [\"extra\"]\n\
+         semver_check_features = [[], [\"default\"], [\"std\", \"serde\"]]\n",
+    );
+    // The published version of `one` has a function behind each feature set, plus one
+    // behind the publish features, and the `fix` commit removes all of them.
+    fs_err::write(
+        temp_dir.path().join("registry/one/src/lib.rs"),
+        "#[cfg(not(feature = \"std\"))]\npub fn no_std_function() {}\n\
+         #[cfg(feature = \"default\")]\npub fn default_function() {}\n\
+         #[cfg(feature = \"serde\")]\npub fn serde_function() {}\n\
+         #[cfg(feature = \"extra\")]\npub fn extra_function() {}\n",
+    )
+    .unwrap();
+    // The published version of `two` has a function behind `extra`, and the `fix` commit
+    // removes it.
+    fs_err::write(
+        temp_dir.path().join("registry/two/src/lib.rs"),
+        "#[cfg(feature = \"extra\")]\npub fn extra_function() {}\n",
+    )
+    .unwrap();
+    change_package(&repo, "one", "fix: remove functions");
+    change_package(&repo, "two", "fix: remove function");
+
+    let output = run_workspace_update(&temp_dir, &repo, None);
+
+    // Each set of `one` reports the functions it enables, after a line with its features.
+    // Three labeled reports prove that `one` checks its own sets instead of the workspace one.
+    // No set enables `extra`: the sets replace the publish features.
+    let reports: Vec<(&str, Vec<&str>)> = output
+        .split("Features: ")
+        .skip(1)
+        .map(|report| {
+            let functions = [
+                "no_std_function",
+                "default_function",
+                "serde_function",
+                "extra_function",
+            ]
+            .into_iter()
+            .filter(|function| report.contains(&format!("function one::{function},")))
+            .collect();
+            (report.lines().next().unwrap(), functions)
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            ("(none)", vec!["no_std_function"]),
+            ("default", vec!["default_function"]),
+            ("std, serde", vec!["serde_function"]),
+        ],
+        "{output}"
+    );
+    // `two` checks the workspace set, as it lacks the features of `one`'s sets. The set doesn't
+    // enable `extra`, so removing `extra_function` is compatible. Without the workspace set,
+    // cargo-semver-checks' heuristic would enable `extra` and report the removal.
+    // Even without default features, `["default"]` is a valid set.
+    assert!(
+        output.contains("`two`: 1.0.0 -> 1.0.1 (✓ API compatible changes)"),
+        "{output}"
+    );
+}
 
 #[test]
 fn update_workspace_without_publishable_packages() {
@@ -19,6 +514,77 @@ fn update_workspace_without_publishable_packages() {
     repo.is_clean().unwrap();
     assert_eq!(repo.current_commit_hash().unwrap(), original_commit);
     assert!(!repo.directory().join("one/CHANGELOG.md").exists());
+}
+
+#[test]
+fn update_bumps_version_whose_build_metadata_changed_since_release() {
+    let (temp_dir, repo) = released_workspace(
+        &[("one", "version.workspace = true\n")],
+        "\n[workspace.package]\nversion = \"0.2.0+sdk-1.4.363\"\n",
+        "[workspace]\nsemver_check = false\n",
+    );
+    // Only the build metadata changes, so `0.2.0` is still the published version.
+    set_workspace_version(&repo, "0.2.0+sdk-1.4.363", "0.2.0+sdk-1.4.370");
+    change_package(&repo, "one", "fix: update one");
+
+    let summary = run_workspace_update(&temp_dir, &repo, None);
+
+    assert_locked_versions(repo.directory(), &[("one", "0.2.1+sdk-1.4.370")]);
+    assert!(
+        summary.contains("`one`: 0.2.0+sdk-1.4.363 -> 0.2.1+sdk-1.4.370"),
+        "{summary}"
+    );
+    let changelog = fs_err::read_to_string(repo.directory().join("one/CHANGELOG.md")).unwrap();
+    assert!(
+        changelog.contains("/compare/v0.2.0+sdk-1.4.363...v0.2.1+sdk-1.4.370"),
+        "{changelog}"
+    );
+}
+
+#[test]
+fn update_ignores_inherited_dev_dependency_requirement_changes() {
+    for (kind, released) in [
+        ("dev-dependencies", false),
+        ("dependencies", true),
+        ("build-dependencies", true),
+    ] {
+        let package = format!("version = \"1.0.0\"\n[{kind}]\nanyhow.workspace = true\n");
+        // Patch the registry dependency `anyhow` with a local stub, so cargo resolves it offline.
+        let (temp_dir, repo) = released_workspace(
+            &[
+                ("one", &package),
+                ("anyhow", "version = \"1.0.5\"\npublish = false\n"),
+            ],
+            "[workspace.dependencies]\nanyhow = \"1.0.0\"\n\
+             [patch.crates-io]\nanyhow = { path = \"anyhow\" }\n",
+            "[workspace]\nsemver_check = false\n",
+        );
+        // Only the workspace manifest changes: the package has no commits of its own.
+        let manifest_path = repo.directory().join("Cargo.toml");
+        let manifest = fs_err::read_to_string(&manifest_path).unwrap();
+        fs_err::write(
+            manifest_path,
+            manifest.replace("anyhow = \"1.0.0\"", "anyhow = \"1.0.1\""),
+        )
+        .unwrap();
+        repo.add_all_and_commit("chore: update workspace dependency")
+            .unwrap();
+
+        run_workspace_update(&temp_dir, &repo, None);
+
+        if released {
+            assert_locked_versions(repo.directory(), &[("one", "1.0.1")]);
+            let changelog =
+                fs_err::read_to_string(repo.directory().join("one/CHANGELOG.md")).unwrap();
+            assert!(
+                changelog.contains("update Cargo.toml dependencies"),
+                "{changelog}"
+            );
+        } else {
+            // No version bump and no changelog: release-plz didn't touch the repository.
+            repo.is_clean().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -106,6 +672,49 @@ changelog_include = ["three"]
             );
         }
     }
+}
+
+#[test]
+fn changelog_include_commits_bump_the_version_at_most_by_a_patch() {
+    let config = r#"
+[workspace]
+semver_check = false
+[[package]]
+name = "without_commits"
+changelog_include = ["core"]
+[[package]]
+name = "with_feature"
+changelog_include = ["core"]
+"#;
+    let (temp_dir, repo) = released_workspace(
+        &[
+            ("without_commits", "version = \"1.0.0\"\n"),
+            ("with_feature", "version = \"1.0.0\"\n"),
+            ("core", "version = \"1.0.0\"\n"),
+        ],
+        "",
+        config,
+    );
+    change_package(&repo, "core", "feat!: break core");
+    change_package(&repo, "with_feature", "feat: update with_feature");
+
+    run_workspace_update(&temp_dir, &repo, None);
+
+    // The breaking change of `core` doesn't break the packages that include its commits.
+    assert_locked_versions(
+        repo.directory(),
+        &[
+            // Only the included commits release it, as if `core` was a dependency.
+            ("without_commits", "1.0.1"),
+            // Its own `feat` commit requires a bigger increment than the included commits.
+            ("with_feature", "1.1.0"),
+            ("core", "2.0.0"),
+        ],
+    );
+    // The changelog lists the breaking change, even if it only bumps the patch.
+    let changelog =
+        fs_err::read_to_string(repo.directory().join("without_commits/CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("break core"), "{changelog}");
 }
 
 #[tokio::test]
@@ -230,6 +839,26 @@ fn update_lists_package_files_again_after_changes_in_skipped_commits() {
     );
 }
 
+#[test]
+fn update_lists_package_files_again_after_changes_beyond_the_first_batch() {
+    // The walk has more snapshots than the first `diff-tree` batch compares,
+    // and a commit in a later batch adds a Rust source. HEAD and the parent of
+    // that commit each ask Cargo, and every other snapshot reuses a list.
+    assert_package_file_listings_with_change(
+        "later batch",
+        |repo| {
+            for i in 0..20 {
+                if i == 10 {
+                    fs_err::write(repo.directory().join("one/src/extra.rs"), "").unwrap();
+                }
+                change_package(repo, "one", &format!("fix: change {i}"));
+            }
+        },
+        3,
+        21,
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn update_lists_package_files_when_checkout_hooks_change_files() {
@@ -278,8 +907,13 @@ fn update_lists_package_files_when_older_snapshots_track_a_checkout_hook() {
     // only when the walk starts would still reuse a stale list.
     fs_err::remove_file(&hook).unwrap();
     change_package(&repo, "one", "fix: second change");
+    // Neither HEAD nor the second change has the hook, so the second change
+    // reuses HEAD's list. The hook's removal makes the first change ask Cargo,
+    // and the release snapshot must check for the hook again rather than keep
+    // the answer for the newer checkouts.
+    change_package(&repo, "one", "fix: third change");
 
-    assert_package_file_listings(&temp_dir, &repo, "tracked hook", 4, 0);
+    assert_package_file_listings(&temp_dir, &repo, "tracked hook", 4, 1);
 }
 
 /// Install at `hook` an executable script that removes the untracked file
@@ -345,6 +979,53 @@ fn update_lists_package_files_with_a_symlinked_manifest() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn update_restores_the_lockfile_rewritten_by_cargo_before_1_87() {
+    let (temp_dir, repo) = single_package_workspace();
+    change_package(&repo, "one", "fix: first change");
+    // Cargo rewrites this hand-written lockfile when it resolves the workspace to
+    // package a lockfile. Left rewritten, it would stop the walk from checking
+    // out the first change, which has another lockfile.
+    fs_err::write(
+        repo.directory().join("Cargo.lock"),
+        "# Hand-written lockfile\nversion = 3\n[[package]]\nname = \"one\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    change_package(&repo, "one", "fix: second change");
+    // Emulate a Cargo that predates `--exclude-lockfile` and rejects it.
+    let old_cargo = temp_dir.path().join("old-cargo");
+    fs_err::write(
+        &old_cargo,
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = --exclude-lockfile ]; then
+        echo "error: unexpected argument '--exclude-lockfile' found" >&2
+        exit 1
+    fi
+done
+exec "$REAL_CARGO" "$@"
+"#,
+    )
+    .unwrap();
+    crate::helpers::make_executable(&old_cargo);
+
+    let output = workspace_update_command(&temp_dir, &repo)
+        .env("CARGO", &old_cargo)
+        .env("REAL_CARGO", env!("CARGO"))
+        .env("RELEASE_PLZ_LOG", "release_plz_core=debug")
+        .assert()
+        .success();
+
+    // Each listing falls back to packaging the lockfile.
+    let logs = String::from_utf8(output.get_output().stderr.clone()).unwrap();
+    assert!(
+        logs.contains("Run `cargo package --list --quiet --allow-dirty` in"),
+        "{logs}"
+    );
+    assert_patch_release(&repo, "old cargo", &["first change", "second change"]);
+}
+
 /// Run [`assert_package_file_listings`] on a [`single_package_workspace`]
 /// after the commits `fix: first change` and `fix: second change` to the Rust
 /// source of `one`. `change` runs before the second source change is committed.
@@ -367,8 +1048,8 @@ fn assert_package_file_listings_with_change(
 /// Assert that updating the [`single_package_workspace`] of `repo` runs
 /// `cargo package --list` `cargo_runs` times, including once for the released
 /// source tree, and reuses a historical package file list `reuses` times, while
-/// the update still finds exactly the package changes `fix: first change` and
-/// `fix: second change`.
+/// the update still finds the package changes `fix: first change` and
+/// `fix: second change` but not the initial commit.
 fn assert_package_file_listings(
     temp_dir: &Utf8TempDir,
     repo: &Repo,
@@ -635,6 +1316,64 @@ fn release_commits_keeps_workspace_bump_for_dependency_updates() {
 }
 
 #[test]
+fn private_cascade_preserves_requirements_and_explicit_releases() {
+    // Both inherited and exact path versions must move without inventing releases.
+    let (temp, repo) = released_workspace(
+        &[
+            ("base", "version.workspace = true\npublish = false\n"),
+            ("sibling", "version.workspace = true\npublish = []\n"),
+            (
+                "internal",
+                "version = \"1.0.0\"\npublish = false\n[dependencies]\nbase = { path = \"../base\", version = \"=1.0.0\" }\n",
+            ),
+            (
+                "binary",
+                "version = \"1.0.0\"\npublish = false\n[dependencies]\nsibling = { path = \"../sibling\", version = \"=1.0.0\" }\n",
+            ),
+        ],
+        "\n[workspace.package]\nversion = \"1.0.0\"\n",
+        "[workspace]\ngit_only = true\nsemver_check = false\ndependent_update = false\n[[package]]\nname = \"binary\"\ndependent_update = true\n",
+    );
+    change_package(&repo, "base", "feat: change base");
+    let output = release_plz_cmd(&temp.path().join("target"))
+        .current_dir(repo.directory())
+        .arg("update")
+        .env("CARGO_NET_OFFLINE", "true")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let summary = String::from_utf8(output).unwrap();
+    assert_locked_versions(
+        repo.directory(),
+        &[
+            ("base", "1.1.0"),
+            ("sibling", "1.1.0"),
+            ("internal", "1.0.0"),
+            ("binary", "1.0.1"),
+        ],
+    );
+    for (name, released) in [
+        ("base", true),
+        ("binary", true),
+        ("internal", false),
+        ("sibling", false),
+    ] {
+        assert_eq!(
+            repo.directory().join(name).join("CHANGELOG.md").exists(),
+            released,
+            "{name}: {summary}"
+        );
+        assert_eq!(
+            summary.contains(&format!("`{name}`:")),
+            released,
+            "{summary}"
+        );
+    }
+}
+
+#[test]
 fn dependency_updates_match_renamed_packages_among_unrelated_updates() {
     let (temp_dir, repo) = released_workspace(
         &[
@@ -732,12 +1471,7 @@ fn shared_changelog_previous_version_of_bumped_package_is_its_registry_version()
         ),
     );
     // Bump the workspace version, but only publish `published` at 1.1.0.
-    let path = repo.directory().join("Cargo.toml");
-    let manifest = fs_err::read_to_string(&path).unwrap();
-    fs_err::write(path, manifest.replace("1.0.0", "1.1.0")).unwrap();
-    generate_lockfile(repo.directory());
-    repo.add_all_and_commit("chore: bump workspace version")
-        .unwrap();
+    set_workspace_version(&repo, "1.0.0", "1.1.0");
     repo.tag_lightweight("published-v1.1.0").unwrap();
     let registry_dir = temp_dir.path().join("registry");
     let path = registry_dir.join("published/Cargo.toml");
@@ -840,6 +1574,99 @@ fn shared_changelog_keeps_entry_matching_another_package_release() {
     for entry in ["update support", "update consumer", "release support"] {
         assert!(changelog.contains(entry), "{changelog}");
     }
+}
+
+#[test]
+fn workspace_changelog_keeps_package_histories() {
+    // Independent versions must not be presented as one artificial release.
+    let (temp, repo) = released_workspace(
+        &[
+            ("beta", "version = \"2.0.0\""),
+            ("alpha", "version = \"1.0.0\""),
+            ("hidden", "version = \"1.0.0\""),
+        ],
+        "",
+        "[workspace]\nsemver_check = false\nworkspace_changelog = \"CHANGELOG.md\"\n[[package]]\nname = \"hidden\"\nchangelog_update = false\n",
+    );
+    let root = repo.directory().join("CHANGELOG.md");
+    let alpha = repo.directory().join("alpha/CHANGELOG.md");
+    fs_err::write(
+        &root,
+        "# Changelog\n\nOverview\n\n## Previous\n\nOlder notes\n",
+    )
+    .unwrap();
+    fs_err::write(&alpha, "# Changelog\n\n## [1.0.0]\n\nOld alpha entry\n").unwrap();
+    repo.add_all_and_commit("docs: keep history").unwrap();
+    change_package(&repo, "beta", "fix: repair beta");
+    change_package(&repo, "alpha", "feat: enhance alpha");
+    change_package(&repo, "hidden", "fix: internal only");
+    workspace_update_command(&temp, &repo)
+        .args(["--release-date", "2026-03-01"])
+        .assert()
+        .success();
+    let history = fs_err::read_to_string(alpha).unwrap();
+    assert!(
+        history.contains("enhance alpha") && history.contains("Old alpha entry"),
+        "{history}"
+    );
+    assert!(!history.contains("repair beta"));
+    let other = fs_err::read_to_string(repo.directory().join("beta/CHANGELOG.md")).unwrap();
+    assert!(other.contains("repair beta") && !other.contains("enhance alpha"));
+    let log = fs_err::read_to_string(root).unwrap();
+    assert!(
+        log.starts_with("# Changelog\n\nOverview\n\n## 2026-03-01\n\n### alpha v1.1.0\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("### beta v2.0.1") && log.contains("#### Fixed"),
+        "{log}"
+    );
+    assert!(log.ends_with("## Previous\n\nOlder notes\n"));
+    assert_eq!(log.matches("enhance alpha").count(), 1);
+    assert_eq!(log.matches("repair beta").count(), 1);
+    assert!(!log.contains("Old alpha entry") && !log.contains("internal only"));
+}
+
+#[test]
+fn workspace_changelog_summarizes_shared_versions_once() {
+    // Both crates inherit the same version but have independent changelogs.
+    let (temp, repo) = released_workspace(
+        &[
+            ("one", "version.workspace = true"),
+            ("two", "version.workspace = true"),
+        ],
+        "\n[workspace.package]\nversion = \"1.0.0\"\n",
+        "[workspace]\nsemver_check = false\nworkspace_changelog = \"NEWS.md\"\n",
+    );
+    change_package(&repo, "one", "fix: repair first");
+    change_package(&repo, "two", "feat: enhance second");
+    run_workspace_update(&temp, &repo, None);
+    let path = repo.directory().join("NEWS.md");
+    let log = fs_err::read_to_string(&path).unwrap();
+    assert!(log.starts_with("# Changelog\n\n## v1.1.0 - "), "{log}");
+    assert!(log.contains("### one v1.1.0") && log.contains("### two v1.1.0"));
+    repo.add_all_and_commit("chore: prepare release").unwrap();
+    run_workspace_update(&temp, &repo, None);
+    assert_eq!(fs_err::read_to_string(path).unwrap(), log);
+}
+
+#[test]
+fn workspace_changelog_rejects_a_package_path_before_writing() {
+    // Even an unchanged member's history must not be replaced by the summary.
+    let (temp, repo) = released_workspace(
+        &[
+            ("one", "version = \"1.0.0\""),
+            ("two", "version = \"1.0.0\""),
+        ],
+        "",
+        "[workspace]\nsemver_check = false\nworkspace_changelog = \"./two/CHANGELOG.md\"\n",
+    );
+    change_package(&repo, "one", "fix: update one");
+    let failure = workspace_update_command(&temp, &repo).assert().failure();
+    let error = String::from_utf8_lossy(&failure.get_output().stderr);
+    assert!(error.contains("workspace_changelog"), "{error}");
+    assert_locked_versions(repo.directory(), &[("one", "1.0.0"), ("two", "1.0.0")]);
+    assert!(!repo.directory().join("two/CHANGELOG.md").exists());
 }
 
 #[test]
@@ -963,6 +1790,16 @@ fn dependency_updates_respect_pre_bumped_workspace_versions_with_release_commits
     );
 }
 
+#[test]
+fn dependency_updates_bump_workspace_versions_whose_build_metadata_changed() {
+    update_workspace_version_consumer(
+        "",
+        "0.2.0+sdk-1.4.363",
+        Some("0.2.0+sdk-1.4.370"),
+        "0.2.1+sdk-1.4.370",
+    );
+}
+
 /// Releases `support` in a workspace published at `published_version`, whose
 /// `consumer` depends on `support` and inherits the workspace version, which is
 /// manually set to `bumped_version` after the release, if any.
@@ -984,12 +1821,7 @@ fn update_workspace_version_consumer(
         &format!("[workspace]\nsemver_check = false\n{release_plz_toml}"),
     );
     if let Some(bumped_version) = bumped_version {
-        let path = repo.directory().join("Cargo.toml");
-        let manifest = fs_err::read_to_string(&path).unwrap();
-        fs_err::write(path, manifest.replace(published_version, bumped_version)).unwrap();
-        generate_lockfile(repo.directory());
-        repo.add_all_and_commit("chore: bump workspace version")
-            .unwrap();
+        set_workspace_version(&repo, published_version, bumped_version);
     }
     change_package(&repo, "support", "feat: update support");
 
@@ -2073,6 +2905,17 @@ fn released_workspace(
     (temp_dir, repo)
 }
 
+/// Changes the workspace version in the root `Cargo.toml` of `repo` from `from`
+/// to `to`, and commits the change.
+fn set_workspace_version(repo: &Repo, from: &str, to: &str) {
+    let path = repo.directory().join("Cargo.toml");
+    let manifest = fs_err::read_to_string(&path).unwrap();
+    fs_err::write(path, manifest.replace(from, to)).unwrap();
+    generate_lockfile(repo.directory());
+    repo.add_all_and_commit("chore: bump workspace version")
+        .unwrap();
+}
+
 /// Creates a `project` workspace with its git repository and a matching `registry`
 /// workspace, which models the published versions.
 ///
@@ -2115,7 +2958,7 @@ fn init_workspace(
 }
 
 fn generate_lockfile(dir: &Utf8Path) {
-    assert_cmd::Command::new("cargo")
+    cargo_cmd()
         .current_dir(dir)
         .args(["generate-lockfile", "--offline"])
         .assert()
@@ -2160,6 +3003,8 @@ fn workspace_update_command(temp_dir: &Utf8TempDir, repo: &Repo) -> assert_cmd::
     let mut cmd = release_plz_cmd(&temp_dir.path().join("target"));
     cmd.current_dir(repo.directory())
         .args(["update", "--registry-manifest-path"])
-        .arg(temp_dir.path().join("registry/Cargo.toml"));
+        .arg(temp_dir.path().join("registry/Cargo.toml"))
+        // The fixtures resolve only local or patched packages, so cargo never needs the network.
+        .env("CARGO_NET_OFFLINE", "true");
     cmd
 }
