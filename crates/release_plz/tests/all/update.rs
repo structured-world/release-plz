@@ -2800,6 +2800,41 @@ fn check_shared_submodule_url(section: &str) {
     assert!(!calls.contains("submodule update --checkout -- vendor/b"));
 }
 
+/// An index inherited from the working copy no longer lists the dependency.
+/// The release worktree must use its own gitlink to restore it for Cargo.
+#[test]
+fn git_only_update_uses_the_release_index() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let dir = released_with_member_b(temp_dir.path(), "../vendor/dep");
+    let repo = Repo::init(&dir);
+    add_submodule(&repo, dep.directory(), "vendor/dep");
+    generate_lockfile(&dir);
+    repo.add_all_and_commit("chore: add dep").unwrap();
+    repo.tag_lightweight("app-v0.1.0").unwrap();
+    repo.tag_lightweight("b-v0.1.0").unwrap();
+
+    repo.git(&["rm", "vendor/dep"]).unwrap();
+    drop_dependencies_of_b(&dir);
+    fs_err::write(dir.join("app/src/lib.rs"), "// Fixed\n").unwrap();
+    repo.add_all_and_commit("fix: update app and drop dep")
+        .unwrap();
+
+    let trace = temp_dir.path().join("git.trace");
+    git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_TRACE", &trace)
+        .env("GIT_INDEX_FILE", dir.join(".git/index"))
+        .assert()
+        .success();
+    let calls = fs_err::read_to_string(trace).unwrap();
+    assert!(
+        calls.contains("submodule update --checkout -- vendor/dep"),
+        "{calls}"
+    );
+    repo.git(&["diff", "--cached", "--quiet"]).unwrap();
+    assert_patch_version(&repo, "app/Cargo.toml");
+}
+
 /// A `.gitmodules` section left behind once its gitlink was removed is not a
 /// submodule of the working copy: the release's submodule of that name is
 /// fetched as one removed since.

@@ -551,10 +551,9 @@ fn declared(repo: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>> {
     if gitlinks.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut command = Command::new("git");
+    let mut command = git(repo);
     command
-        .args(["config", "-z", "-f"])
-        .arg(&gitmodules)
+        .args(["config", "-z", "-f", ".gitmodules"])
         .args(["--get-regexp", r"^submodule\..*\.(path|url)$"]);
     let Some(entries) = run_optional(command, &format!("reading {gitmodules}"))? else {
         return Ok(BTreeMap::new());
@@ -716,6 +715,18 @@ fn config(repo: &Utf8Path, key: &str) -> anyhow::Result<Option<String>> {
 
 fn git(repo: &Utf8Path) -> Command {
     let mut command = Command::new("git");
+    // A hook's repository paths override -C, even for a different worktree.
+    // Keep command-scope configuration, including transport restrictions.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(key);
+    }
     // GIT_CONFIG redirects only `git config`. Read the same transport rules
     // and remotes that Git uses for the actual checkout.
     command.env_remove("GIT_CONFIG");
