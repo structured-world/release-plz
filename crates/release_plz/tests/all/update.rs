@@ -2001,6 +2001,50 @@ fn git_only_update_withholds_rewritten_checkout_paths() {
     assert!(!logs.contains("PATHSECRET"), "{logs}");
 }
 
+/// A legacy selector for `git config` must not hide a repository's transport
+/// denial when Git restores a nested submodule removed after the release.
+#[test]
+fn git_only_update_keeps_nested_transport_policy_with_git_config() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let inner = crate_repo(&temp_dir.path().join("inner"), "inner", "");
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    add_submodule(&dep, inner.directory(), "inner");
+    dep.git(&[
+        "config",
+        "-f",
+        ".gitmodules",
+        "submodule.inner.url",
+        "test-mirror://example.invalid/inner",
+    ])
+    .unwrap();
+    dep.add_all_and_commit("add inner").unwrap();
+    let repo = git_only_app(temp_dir.path(), "");
+    add_submodule(&repo, dep.directory(), "dep");
+    release_then_fix(&repo);
+    repo.git(&["rm", "dep"]).unwrap();
+    repo.add_all_and_commit("fix: remove dep").unwrap();
+    repo.git(&["config", "protocol.test-mirror.allow", "never"])
+        .unwrap();
+
+    // Unknown transports are already restricted in submodules by default.
+    // The local denial must override an explicit global permission.
+    let global = temp_dir.path().join("global.config");
+    fs_err::write(&global, "[protocol \"test-mirror\"]\nallow = always\n").unwrap();
+    let selector = temp_dir.path().join("empty.config");
+    fs_err::write(&selector, "").unwrap();
+    let result = git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_CONFIG", &selector)
+        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
+        .assert()
+        .success();
+    let logs = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(
+        logs.contains("transport 'test-mirror' not allowed"),
+        "{logs}"
+    );
+}
+
 /// A nested submodule the working copy has checked out is checked out in the
 /// release too, as a dependency can live in it.
 #[test]
@@ -2652,6 +2696,47 @@ fn git_only_update_reconstructs_nested_submodules_under_an_overridden_url() {
     change_app(&repo);
 
     assert_git_only_patch_release(&temp_dir, &repo);
+}
+
+/// A moved section still owns its opt-out even if another checkout reuses
+/// the released path. Explain why the released dependency stays empty.
+#[test]
+fn git_only_update_explains_a_moved_submodule_opt_out() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let repo = git_only_app(temp_dir.path(), "");
+    add_submodule(&repo, dep.directory(), "vendor/original");
+    release_then_fix(&repo);
+    add_submodule(&repo, dep.directory(), "vendor/moved");
+    repo.git(&["submodule", "deinit", "-f", "vendor/moved"])
+        .unwrap();
+    for (from, to) in [
+        ("vendor/original", "replacement"),
+        ("vendor/moved", "vendor/original"),
+    ] {
+        repo.git(&[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--rename-section",
+            &format!("submodule.{from}"),
+            &format!("submodule.{to}"),
+        ])
+        .unwrap();
+    }
+    repo.add_all_and_commit("fix: move submodule and reuse its path")
+        .unwrap();
+
+    let trace = temp_dir.path().join("git.trace");
+    let result = git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_TRACE", &trace)
+        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
+        .assert()
+        .success();
+    let calls = fs_err::read_to_string(trace).unwrap();
+    assert!(!calls.contains("submodule update --checkout -- vendor/original"));
+    let logs = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(logs.contains("skipping release submodule vendor/original at vendor/original: working copy at vendor/moved is uninitialized"), "{logs}");
 }
 
 /// Of two submodules of the release with one URL, the one removed since is

@@ -312,6 +312,12 @@ fn select_submodules<'a>(
             // fetched, as `git submodule update` without `--init` leaves it.
             // Fetching it anyway would cost every comparison a download that
             // can be large or need credentials the run lacks.
+            if current.path != submodule.path {
+                warn!(
+                    "skipping release submodule {name} at {}: working copy at {} is uninitialized",
+                    submodule.path, current.path
+                );
+            }
             continue;
         };
         // A shallow checkout can lack the release commit even when the
@@ -710,6 +716,9 @@ fn config(repo: &Utf8Path, key: &str) -> anyhow::Result<Option<String>> {
 
 fn git(repo: &Utf8Path) -> Command {
     let mut command = Command::new("git");
+    // GIT_CONFIG redirects only `git config`. Read the same transport rules
+    // and remotes that Git uses for the actual checkout.
+    command.env_remove("GIT_CONFIG");
     command.arg("-C").arg(repo);
     command
 }
