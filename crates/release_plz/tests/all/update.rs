@@ -2659,6 +2659,16 @@ fn git_only_update_reconstructs_nested_submodules_under_an_overridden_url() {
 /// it is still fetched, as the release needs it.
 #[test]
 fn git_only_update_tells_apart_submodules_sharing_a_url() {
+    check_shared_submodule_url("vendor/b");
+}
+
+/// Renaming the section cannot transfer its opt-out to a removed sibling.
+#[test]
+fn git_only_update_reserves_a_renamed_section_with_the_same_path() {
+    check_shared_submodule_url("renamed");
+}
+
+fn check_shared_submodule_url(section: &str) {
     let temp_dir = Utf8TempDir::new().unwrap();
     let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
     let dir = released_with_member_b(temp_dir.path(), "../vendor/a");
@@ -2679,11 +2689,30 @@ fn git_only_update_tells_apart_submodules_sharing_a_url() {
         .unwrap();
     repo.git(&["submodule", "deinit", "-f", "vendor/b"])
         .unwrap();
+    if section != "vendor/b" {
+        repo.git(&[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--rename-section",
+            "submodule.vendor/b",
+            &format!("submodule.{section}"),
+        ])
+        .unwrap();
+    }
     fs_err::remove_dir_all(dir.join(".git/modules/vendor")).unwrap();
     fs_err::write(dir.join("app/src/lib.rs"), "// Fixed\n").unwrap();
     repo.add_all_and_commit("fix: update app").unwrap();
 
-    assert_git_only_patch_release_of(&temp_dir, &repo, "app/Cargo.toml");
+    let trace = temp_dir.path().join("git.trace");
+    git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_TRACE", &trace)
+        .assert()
+        .success();
+    assert_patch_version(&repo, "app/Cargo.toml");
+    let calls = fs_err::read_to_string(trace).unwrap();
+    assert!(calls.contains("submodule update --checkout -- vendor/a"));
+    assert!(!calls.contains("submodule update --checkout -- vendor/b"));
 }
 
 /// A `.gitmodules` section left behind once its gitlink was removed is not a

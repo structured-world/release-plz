@@ -87,6 +87,68 @@ fn missing_required_commit_reports_all_sources() {
 }
 
 #[test]
+fn branch_conditional_denial_survives_a_detached_release() {
+    // The operator's include applies to the invoking branch, not the release commit.
+    let dir = Utf8TempDir::new().unwrap();
+    let (release, current, _) = checkout_pair(&dir, "dep", "file:///missing/dep");
+    let policy = current.directory().join("transport.config");
+    fs_err::write(&policy, "[protocol \"file\"]\nallow = never\n").unwrap();
+    current
+        .git(&[
+            "config",
+            &format!("includeIf.onbranch:{}.path", current.original_branch()),
+            policy.as_str(),
+        ])
+        .unwrap();
+    assert_eq!(
+        current
+            .git(&["config", "--get", "protocol.file.allow"])
+            .unwrap(),
+        "never"
+    );
+    release.git(&["checkout", "--detach", "HEAD"]).unwrap();
+    let err = check_out(release.directory(), current.directory()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("transport 'file' not allowed"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn nested_fetch_inherits_root_transport_restrictions() {
+    // File access is explicitly allowed, but a missing child commit must
+    // not cause a network retry over a forbidden transport.
+    for key in ["protocol.allow", "protocol.git.allow"] {
+        let dir = Utf8TempDir::new().unwrap();
+        let url = "file:///missing/dep";
+        let (release, current, parent) = checkout_pair(&dir, "dep", url);
+        current.git(&["config", key, "never"]).unwrap();
+        current
+            .git(&["config", "protocol.file.allow", "always"])
+            .unwrap();
+        let child = parent.directory().join("dep");
+        fs_err::create_dir(&child).unwrap();
+        Repo::init(&child);
+        parent
+            .git(&["commit", "--allow-empty", "-m", "missing from child"])
+            .unwrap();
+        record_link(
+            &parent,
+            "nested",
+            "git://127.0.0.1:0/nested",
+            &parent.current_commit_hash().unwrap(),
+        );
+        parent.git(&["commit", "-m", "add child"]).unwrap();
+        record_link(&release, "dep", url, &parent.current_commit_hash().unwrap());
+        let err = check_out(release.directory(), current.directory()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("transport 'git' not allowed"),
+            "{err:#}"
+        );
+    }
+}
+
+#[test]
 fn an_explicit_file_denial_applies_to_the_local_copy() {
     // The local optimization must respect both ways to deny file transport.
     for key in ["protocol.file.allow", "protocol.allow"] {
@@ -111,7 +173,7 @@ fn nested_local_checkout_respects_inherited_denial() {
         release.directory(),
         Some(current.directory()),
         Some("https://example.com/parent"),
-        Some("never"),
+        &super::TransportPolicy::from([("protocol.file.allow".into(), "never".into())]),
     )
     .unwrap_err();
     assert!(
@@ -309,6 +371,23 @@ fn rejects_invalid_gitmodules_when_the_index_has_a_gitlink() {
         panic!("invalid submodule metadata was ignored");
     };
     assert!(error.to_string().contains(".gitmodules failed"), "{error}");
+}
+
+#[test]
+fn redirect_targets_are_withheld_on_submodule_failure() {
+    // Git can report the same redirect in both a warning and a fatal error.
+    let original = "https://host/project";
+    for target in [
+        "https://other.example/private-token/repo",
+        "https://host/project/private-token/repo",
+    ] {
+        let message =
+            format!("warning: redirecting to {target}/\nfatal: unable to access '{target}/': 403");
+        let result = redact(&message, &[original]);
+        assert!(!result.contains("private-token"), "{result}");
+        assert!(!result.contains("other.example"), "{result}");
+        assert!(result.contains("403"), "{result}");
+    }
 }
 
 #[test]

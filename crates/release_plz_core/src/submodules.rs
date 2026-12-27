@@ -65,7 +65,31 @@ struct Selected<'a> {
 /// repository. A mirror preserves that choice when the checked-out branch
 /// shares history with the release. No git configuration is written.
 pub(crate) fn check_out(release: &Utf8Path, working_copy: &Utf8Path) -> anyhow::Result<()> {
-    check_out_level(release, Some(working_copy), None, None)
+    if !release.join(".gitmodules").try_exists()? {
+        return Ok(());
+    }
+    // A detached worktree no longer matches includeIf.onbranch. Read the
+    // invoking checkout last and keep its rules for every nested clone.
+    let mut policy = transport_policy(release)?;
+    policy.extend(transport_policy(working_copy)?);
+    check_out_level(release, Some(working_copy), None, &policy)
+}
+
+type TransportPolicy = BTreeMap<String, String>;
+
+fn transport_policy(repo: &Utf8Path) -> anyhow::Result<TransportPolicy> {
+    let mut command = git(repo);
+    command.args(["config", "-z", "--get-regexp", r"^protocol(\..+)?\.allow$"]);
+    let mut policy = TransportPolicy::new();
+    if let Some(entries) = run_optional(command, "reading Git transport policy")? {
+        for entry in entries.split_terminator('\0') {
+            let (key, value) = entry
+                .split_once('\n')
+                .context("missing Git transport policy value")?;
+            policy.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    Ok(policy)
 }
 
 /// The working copy determines which submodules are initialized. The release
@@ -74,7 +98,7 @@ fn check_out_level(
     release: &Utf8Path,
     working_copy: Option<&Utf8Path>,
     released_url: Option<&str>,
-    inherited_policy: Option<&str>,
+    policy: &TransportPolicy,
 ) -> anyhow::Result<()> {
     let declared = declared(release)?;
     if declared.is_empty() {
@@ -94,23 +118,12 @@ fn check_out_level(
     };
 
     let (required, optional) = select_submodules(&declared, &current, working_copy, base);
-    // Neither clone subprocesses nor their repositories inherit the
-    // superproject's local transport settings.
-    let local_policy = if inherited_policy.is_none() {
-        match config(release, "protocol.file.allow")? {
-            Some(policy) => Some(policy),
-            None => config(release, "protocol.allow")?,
-        }
-    } else {
-        None
-    };
-    let file_policy = inherited_policy.or(local_policy.as_deref());
     for submodule in &required {
-        check_out_tree(release, submodule, file_policy)?;
+        check_out_tree(release, submodule, policy)?;
     }
     // Optional all the way down: whatever fails below one only warns.
     for submodule in &optional {
-        if let Err(error) = check_out_tree(release, submodule, file_policy) {
+        if let Err(error) = check_out_tree(release, submodule, policy) {
             warn!("{error:?}");
         }
     }
@@ -120,9 +133,9 @@ fn check_out_level(
 fn check_out_tree(
     release: &Utf8Path,
     submodule: &Selected<'_>,
-    file_policy: Option<&str>,
+    policy: &TransportPolicy,
 ) -> anyhow::Result<()> {
-    check_out_submodule(release, submodule, file_policy)?;
+    check_out_submodule(release, submodule, policy)?;
     let restored = release.join(submodule.path);
     if !restored.join(".gitmodules").try_exists()? {
         return Ok(());
@@ -140,7 +153,7 @@ fn check_out_tree(
         &restored,
         counterpart,
         submodule.released_url.as_deref(),
-        file_policy,
+        policy,
     )
 }
 
@@ -165,26 +178,72 @@ fn has_merge_base(checkout: &Utf8Path, commit: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-fn matching_section<'a>(
-    name: &str,
-    submodule: &Declared,
-    declared: &BTreeMap<String, Declared>,
+/// Reserve stronger matches on both sides before considering a weaker key.
+/// A shared URL alone cannot tell which checkout the operator opted out of.
+fn matching_sections<'a>(
+    declared: &'a BTreeMap<String, Declared>,
     current: &'a BTreeMap<String, (Declared, Option<String>)>,
-) -> Option<&'a (Declared, Option<String>)> {
-    // A name still present in the release cannot be another module's rename.
-    current.get(name).or_else(|| {
-        let renamed = || {
-            current
-                .iter()
-                .filter(|(name, _)| !declared.contains_key(*name))
-                .map(|(_, section)| section)
-        };
-        let same_url = |(c, _): &&(Declared, Option<String>)| c.url == submodule.url;
-        let same_path = |(c, _): &&(Declared, Option<String>)| c.path == submodule.path;
-        only(renamed().filter(|c| same_url(c) && same_path(c)))
-            .or_else(|| only(renamed().filter(same_url)))
-            .or_else(|| only(renamed().filter(same_path)))
-    })
+) -> BTreeMap<&'a str, &'a str> {
+    let mut matched = BTreeMap::new();
+    let mut remaining = BTreeMap::new();
+    let mut candidates: BTreeMap<_, _> = current
+        .iter()
+        .map(|(name, (module, _))| (name.as_str(), module))
+        .collect();
+    for (name, module) in declared {
+        if candidates.remove(name.as_str()).is_some() {
+            matched.insert(name.as_str(), name.as_str());
+        } else {
+            remaining.insert(name.as_str(), module);
+        }
+    }
+
+    reserve_matches(&mut remaining, &mut candidates, &mut matched, |m| {
+        Some((m.url.as_deref()?, m.path.as_str()))
+    });
+    reserve_matches(&mut remaining, &mut candidates, &mut matched, |m| {
+        m.url.as_deref()
+    });
+    reserve_matches(&mut remaining, &mut candidates, &mut matched, |m| {
+        Some(m.path.as_str())
+    });
+    matched
+}
+
+fn reserve_matches<'a, K: Ord>(
+    remaining: &mut BTreeMap<&'a str, &'a Declared>,
+    candidates: &mut BTreeMap<&'a str, &'a Declared>,
+    matched: &mut BTreeMap<&'a str, &'a str>,
+    key: impl Fn(&'a Declared) -> Option<K> + Copy,
+) {
+    if remaining.is_empty() || candidates.is_empty() {
+        return;
+    }
+    let available = unique_sections(candidates, key);
+    for (key, old) in unique_sections(remaining, key) {
+        if let (Some(old), Some(&Some(new))) = (old, available.get(&key)) {
+            matched.insert(old, new);
+            candidates.remove(new);
+            remaining.remove(old);
+        }
+    }
+}
+
+/// Keep duplicate keys ambiguous even when a third section uses the same key.
+fn unique_sections<'a, K: Ord>(
+    modules: &BTreeMap<&'a str, &'a Declared>,
+    key: impl Fn(&'a Declared) -> Option<K>,
+) -> BTreeMap<K, Option<&'a str>> {
+    let mut names = BTreeMap::new();
+    for (&name, &module) in modules {
+        if let Some(key) = key(module) {
+            names
+                .entry(key)
+                .and_modify(|value| *value = None)
+                .or_insert(Some(name));
+        }
+    }
+    names
 }
 
 /// Select required and optional checkouts before fetching any of them.
@@ -196,6 +255,7 @@ fn select_submodules<'a>(
 ) -> (Vec<Selected<'a>>, Vec<Selected<'a>>) {
     let mut required = Vec::new();
     let mut optional = Vec::new();
+    let section_names = matching_sections(declared, current);
     for (name, submodule) in declared {
         // Git ignores such a name (and checks out nothing); it would also
         // place the module's repository outside `modules/`.
@@ -231,7 +291,9 @@ fn select_submodules<'a>(
             sources,
             released_url,
         };
-        let matched = matching_section(name, submodule, declared, current);
+        let matched = section_names
+            .get(name.as_str())
+            .and_then(|&name| current.get(name));
         let Some((current, configured)) = matched else {
             let Some(released) = optional_url() else {
                 continue;
@@ -293,7 +355,7 @@ fn select_submodules<'a>(
 fn check_out_submodule(
     repo: &Utf8Path,
     submodule: &Selected<'_>,
-    file_policy: Option<&str>,
+    policy: &TransportPolicy,
 ) -> anyhow::Result<()> {
     // A dot names the shared modules directory, so even cleanup would affect siblings.
     anyhow::ensure!(
@@ -314,17 +376,21 @@ fn check_out_submodule(
     );
     let mut failures = Vec::new();
     for source in &submodule.sources {
-        let (url, policy) = match source {
-            Source::WorkingCopy { path, .. } => {
-                (path.as_str(), Some(file_policy.unwrap_or("always")))
-            }
-            Source::Url(url) => (url.as_str(), file_policy),
+        let url = match source {
+            Source::WorkingCopy { path, .. } => path.as_str(),
+            Source::Url(url) => url.as_str(),
             Source::Unresolved(error) => {
                 failures.push(format!("from its URL: {error:#}"));
                 continue;
             }
         };
-        match update(repo, submodule, url, policy) {
+        match update(
+            repo,
+            submodule,
+            url,
+            policy,
+            matches!(source, Source::WorkingCopy { .. }),
+        ) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 debug!("{error:?}");
@@ -346,7 +412,8 @@ fn update(
     repo: &Utf8Path,
     submodule: &Selected<'_>,
     url: &str,
-    file_policy: Option<&str>,
+    policy: &TransportPolicy,
+    local_checkout: bool,
 ) -> anyhow::Result<()> {
     debug!("checking out submodule {} in {repo}", submodule.path);
     let mut command = git(repo);
@@ -357,8 +424,16 @@ fn update(
     let url_key = format!("submodule.{}.url", submodule.name);
     let active_key = format!("submodule.{}.active", submodule.name);
     let mut config = vec![(active_key.as_str(), "true"), (url_key.as_str(), url)];
-    if let Some(policy) = file_policy {
-        config.push(("protocol.file.allow", policy));
+    config.extend(
+        policy
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    );
+    if local_checkout
+        && !policy.contains_key("protocol.file.allow")
+        && !policy.contains_key("protocol.allow")
+    {
+        config.push(("protocol.file.allow", "always"));
     }
     add_config(&mut command, &config)?;
     // Paths are literal, not patterns.
@@ -527,12 +602,6 @@ fn declared_with_config(
         .collect()
 }
 
-/// The only item of `items`, if there is exactly one.
-fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
-    let item = items.next()?;
-    items.next().is_none().then_some(item)
-}
-
 /// Indexed gitlink paths and the exact commits they require.
 fn gitlinks(repo: &Utf8Path) -> anyhow::Result<BTreeMap<String, String>> {
     let mut command = git(repo);
@@ -676,7 +745,7 @@ fn without_userinfo(url: &str) -> Option<String> {
 /// `text` with credentials removed from the URLs it names, as git repeats
 /// URLs in its errors: each of `urls` (the URLs given to git, which can
 /// carry a token in their path) wholly, with or without its userinfo, and
-/// the userinfo and query of any other `scheme://` URL.
+/// the userinfo and query of other URLs outside submodule downloads.
 fn redact(text: &str, urls: &[&str]) -> String {
     let mut text = text.to_owned();
     // An insteadOf rewrite can extend the original URL with a private path.
@@ -694,6 +763,11 @@ fn redact(text: &str, urls: &[&str]) -> String {
         .filter(|form| !form.is_empty())
         .collect();
     forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.len()));
+    if !forms.is_empty() {
+        // Git may follow a redirect to a token-bearing path. Mask the entire
+        // target before replacing a configured URL that could be its prefix.
+        text = withhold_transfer_urls(&text, &forms);
+    }
     for form in forms {
         text = text.replace(form, "<submodule URL>");
     }
@@ -726,6 +800,29 @@ fn redact(text: &str, urls: &[&str]) -> String {
     }
     redacted.push_str(rest);
     redacted
+}
+
+fn withhold_transfer_urls(text: &str, forms: &[&str]) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(colon) = rest.find("://") {
+        let start = rest[..colon]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .len();
+        let url = &rest[start..];
+        let token = url.split_whitespace().next().unwrap_or_default();
+        // A known local file URL can contain unescaped spaces.
+        let known = forms
+            .iter()
+            .find(|form| url.starts_with(**form))
+            .map_or(0, |form| form.len());
+        let end = token.trim_end_matches(['\'', '"', ':']).len().max(known);
+        result.push_str(&rest[..start]);
+        result.push_str("<submodule URL>");
+        rest = &url[end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 /// The stderr of `output`, safe to show (see [`redact`]).
