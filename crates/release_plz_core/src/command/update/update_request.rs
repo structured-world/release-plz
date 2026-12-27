@@ -21,6 +21,8 @@ pub const DEFAULT_MAX_ANALYZE_COMMITS: u32 = 1000;
 pub struct UpdateRequest {
     /// The manifest of the project you want to update.
     local_manifest: Utf8PathBuf,
+    /// Original Git checkout when release-pr edits a temporary project copy.
+    pub(crate) submodule_source_root: Option<Utf8PathBuf>,
     /// Cargo metadata.
     metadata: Metadata,
     /// Manifest of the project containing packages at the versions published in the Cargo registry.
@@ -61,6 +63,7 @@ impl UpdateRequest {
         let local_manifest = cargo_utils::canonical_local_manifest(local_manifest.as_ref())?;
         Ok(Self {
             local_manifest,
+            submodule_source_root: None,
             metadata,
             registry_manifest: None,
             single_package: None,

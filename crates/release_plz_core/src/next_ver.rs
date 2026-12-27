@@ -1,6 +1,7 @@
 use crate::command::git::{GitRepo, GitWorkTree};
 use crate::registry_packages::{PackagesCollection, RegistryPackage, ReleasedWorkspace};
 use crate::release_regex;
+use crate::submodules;
 use crate::tera::default_tag_name_template;
 use crate::tmp_repo::TempRepo;
 use crate::update_request::UpdateRequest;
@@ -131,6 +132,7 @@ fn process_git_only_package(
     input: &UpdateRequest,
     is_multi_package: bool,
     reconstructed_workspaces: &mut BTreeMap<String, ReconstructedWorkspace>,
+    working_copy_root: &Utf8Path,
 ) -> anyhow::Result<Option<RegistryPackage>> {
     // Get the release tag template, falling back to default based on project structure
     let template = input
@@ -181,6 +183,9 @@ fn process_git_only_package(
 
             repo.checkout_commit(&release_commit)
                 .context("checkout release commit for package")?;
+            // Path dependencies and package files can live in submodules, which the
+            // worktree leaves empty.
+            submodules::check_out(to_utf8_path(worktree.path())?, working_copy_root)?;
 
             // Keep the original manifests and path dependencies. Creating archives would
             // require registry versions even for dependencies that will never be published.
@@ -239,8 +244,16 @@ pub async fn next_versions(input: &UpdateRequest) -> anyhow::Result<(PackagesUpd
 
     // Process git_only packages (version determined from git tags).
     // Worktrees must be kept alive until we're done with the packages.
-    let (mut all_packages, _worktrees) =
-        collect_git_only_packages(git_only_packages, input, is_multi_package)?;
+    let working_copy_root = input
+        .submodule_source_root
+        .as_deref()
+        .unwrap_or(local_project.root());
+    let (mut all_packages, _worktrees) = collect_git_only_packages(
+        git_only_packages,
+        input,
+        is_multi_package,
+        working_copy_root,
+    )?;
 
     // Process registry packages (version determined from registry)
     let (registry_pkgs, registry_collection) = collect_registry_packages(
@@ -292,6 +305,7 @@ fn collect_git_only_packages(
     git_only_packages: Vec<&Package>,
     input: &UpdateRequest,
     is_multi_package: bool,
+    working_copy_root: &Utf8Path,
 ) -> anyhow::Result<(
     BTreeMap<String, RegistryPackage>,
     Vec<ReconstructedWorkspace>,
@@ -313,12 +327,11 @@ fn collect_git_only_packages(
     // reconstruction inputs (repository, manifest, Cargo config) are fixed for this invocation.
     let mut reconstructed_workspaces = BTreeMap::new();
 
-    let mut unreleased_project_repo = GitRepo::open(
-        input
-            .local_manifest_dir()
-            .context("get local manifest dir")?,
-    )
-    .context("create unreleased repo for spinning worktrees")?;
+    let local_manifest_dir = input
+        .local_manifest_dir()
+        .context("get local manifest dir")?;
+    let mut unreleased_project_repo = GitRepo::open(local_manifest_dir)
+        .context("create unreleased repo for spinning worktrees")?;
 
     for package in git_only_packages {
         if let Some(registry_package) = process_git_only_package(
@@ -327,6 +340,7 @@ fn collect_git_only_packages(
             input,
             is_multi_package,
             &mut reconstructed_workspaces,
+            working_copy_root,
         )? {
             all_packages.insert(registry_package.package.name.to_string(), registry_package);
         }
@@ -595,9 +609,13 @@ mod tests {
             .unwrap();
         let metadata = cargo_utils::get_manifest_metadata(&manifest).unwrap();
         let request = super::UpdateRequest::new(metadata.clone()).unwrap();
-        let (packages, _workspaces) =
-            super::collect_git_only_packages(metadata.workspace_packages(), &request, false)
-                .unwrap();
+        let (packages, _workspaces) = super::collect_git_only_packages(
+            metadata.workspace_packages(),
+            &request,
+            false,
+            root.path(),
+        )
+        .unwrap();
         assert_eq!(packages["app"].package.dependencies[0].name, "dep");
     }
 
@@ -634,9 +652,13 @@ mod tests {
         // Keep the returned workspaces alive while inspecting paths in their worktrees.
         let metadata = cargo_utils::get_manifest_metadata(&root.path().join("Cargo.toml")).unwrap();
         let request = super::UpdateRequest::new(metadata.clone()).unwrap();
-        let (packages, workspaces) =
-            super::collect_git_only_packages(metadata.workspace_packages(), &request, true)
-                .unwrap();
+        let (packages, workspaces) = super::collect_git_only_packages(
+            metadata.workspace_packages(),
+            &request,
+            true,
+            root.path(),
+        )
+        .unwrap();
         // Both packages were released at the same commit, so one worktree serves both.
         assert_eq!(workspaces.len(), 1);
         let one = &packages["one"];

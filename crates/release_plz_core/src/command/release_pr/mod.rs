@@ -157,11 +157,13 @@ pub async fn release_pr(input: &ReleasePrRequest) -> anyhow::Result<Option<Relea
     // NOTE: I was planning on using worktrees here too, but a bunch of the tests started failing
     // so I went back to using full copies.
     let local_manifest = tmp_project_manifest_dir.join(CARGO_TOML);
-    let new_update_request = input
+    let mut new_update_request = input
         .update_request
         .clone()
         .set_local_manifest(&local_manifest)
         .context("can't find temporary project")?;
+    // Git's includeIf.gitdir and relative mirrors depend on the original location.
+    new_update_request.submodule_source_root = Some(original_project_root);
     let (packages_to_update, _temp_repository) = update(&new_update_request)
         .await
         .context("failed to update packages")?;
@@ -296,14 +298,29 @@ async fn handle_opened_pr(
 
 async fn create_pr(git_client: &GitClient, repo: &Repo, pr: &Pr) -> anyhow::Result<ReleasePr> {
     repo.checkout_new_branch(&pr.branch)?;
-    if git_client.forge == ForgeType::Github {
-        github_create_release_branch(git_client, repo, &pr.branch, &pr.title).await?;
-    } else {
-        create_release_branch(repo, &pr.branch, &pr.title)?;
-    }
+    let expected_head = match git_client.forge {
+        ForgeType::Github => {
+            github_create_release_branch(git_client, repo, &pr.branch, &pr.title).await?;
+            None
+        }
+        ForgeType::Gitlab => {
+            add_changes_and_commit(repo, &pr.title)?;
+            let sha = repo.current_commit_hash()?;
+            repo.push(&format!("{sha}:refs/heads/{}", pr.branch))?;
+            Some(sha)
+        }
+        ForgeType::Gitea => {
+            add_changes_and_commit(repo, &pr.title)?;
+            repo.push(&pr.branch)?;
+            None
+        }
+    };
     debug!("changes committed to release branch {}", pr.branch);
 
-    let git_pr = git_client.open_pr(pr).await.context("Failed to open PR")?;
+    let git_pr = git_client
+        .open_pr_at(pr, expected_head.as_deref())
+        .await
+        .context("Failed to open PR")?;
     Ok(ReleasePr::new(&git_pr, pr.base_branch.clone()))
 }
 
@@ -449,16 +466,6 @@ async fn github_force_push(
     force_push_result
 }
 
-fn create_release_branch(
-    repository: &Repo,
-    release_branch: &str,
-    commit_message: &str,
-) -> anyhow::Result<()> {
-    add_changes_and_commit(repository, commit_message)?;
-    repository.push(release_branch)?;
-    Ok(())
-}
-
 async fn github_create_release_branch(
     client: &GitClient,
     repository: &Repo,
@@ -495,6 +502,8 @@ fn add_changes_and_commit(repository: &Repo, commit_message: &str) -> anyhow::Re
     Ok(())
 }
 
+#[cfg(test)]
+mod gitlab_tests;
 #[cfg(test)]
 mod tests {
     use base64::prelude::*;
