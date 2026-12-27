@@ -88,9 +88,39 @@ fn check_out_level(
         None => released_url.map(str::to_owned),
     };
 
+    let (required, optional) =
+        select_submodules(&declared, &current, working_copy, base.as_deref())?;
+    for submodule in &required {
+        check_out_tree(release, submodule)?;
+    }
+    // Optional all the way down: whatever fails below one only warns.
+    for submodule in &optional {
+        if let Err(error) = check_out_tree(release, submodule) {
+            warn!("{error:?}");
+        }
+    }
+    Ok(())
+}
+
+fn check_out_tree(release: &Utf8Path, submodule: &Selected<'_>) -> anyhow::Result<()> {
+    check_out_submodule(release, submodule)?;
+    check_out_level(
+        &release.join(submodule.path),
+        submodule.counterpart.as_deref(),
+        submodule.released_url.as_deref(),
+    )
+}
+
+/// Select required and optional checkouts before fetching any of them.
+fn select_submodules<'a>(
+    declared: &'a BTreeMap<String, Declared>,
+    current: &BTreeMap<String, (Declared, Option<String>)>,
+    working_copy: Option<&Utf8Path>,
+    base: Option<&str>,
+) -> anyhow::Result<(Vec<Selected<'a>>, Vec<Selected<'a>>)> {
     let mut required = Vec::new();
     let mut optional = Vec::new();
-    for (name, submodule) in &declared {
+    for (name, submodule) in declared {
         // Git ignores such a name (and checks out nothing); it would also
         // place the module's repository outside `modules/`.
         if !is_valid_name(name) {
@@ -103,7 +133,7 @@ fn check_out_level(
             warn!("submodule {name} of the release has no URL; it is not checked out");
             continue;
         };
-        let released = || match &base {
+        let released = || match base {
             Some(base) => resolve_url(base, released_url),
             // A mirror's local path is not a base for historical relative URLs.
             None if released_url.starts_with("./") || released_url.starts_with("../") => {
@@ -194,28 +224,7 @@ fn check_out_level(
         }
     }
 
-    for submodule in &required {
-        check_out_submodule(release, submodule)?;
-        check_out_level(
-            &release.join(submodule.path),
-            submodule.counterpart.as_deref(),
-            submodule.released_url.as_deref(),
-        )?;
-    }
-    // Optional all the way down: whatever fails below one only warns.
-    for submodule in &optional {
-        let checked_out = check_out_submodule(release, submodule).and_then(|()| {
-            check_out_level(
-                &release.join(submodule.path),
-                None,
-                submodule.released_url.as_deref(),
-            )
-        });
-        if let Err(error) = checked_out {
-            warn!("{error:?}");
-        }
-    }
-    Ok(())
+    Ok((required, optional))
 }
 
 /// Check out one submodule of `repo` at the commit `repo` records, from the
@@ -472,7 +481,7 @@ fn resolve_url(remote: &str, url: &str) -> anyhow::Result<String> {
             } else if is_relative || base == "." {
                 anyhow::bail!("cannot strip one component off url {base:?}");
             } else {
-                base = ".".to_owned();
+                ".".clone_into(&mut base);
             }
         } else if let Some(stripped) = rest.strip_prefix("./") {
             rest = stripped;
