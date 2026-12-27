@@ -624,22 +624,26 @@ impl GitClient {
             }),
         };
 
-        let git_pr = if self.forge == ForgeType::Gitlab {
-            self.create_gitlab_mr(pr, &json_body, waits, expected_head)
-                .await?
-        } else {
-            let rep = self
-                .client
-                .post(self.pulls_url())
-                .json(&json_body)
-                .send()
-                .await
-                .context("failed to send pull request")?
-                .successful_status()
-                .await
-                .context("received unexpected response")?;
-            self.pr_from_response(rep).await?
-        };
+        if self.forge == ForgeType::Gitlab {
+            return self
+                .create_gitlab_mr(pr, &json_body, waits, expected_head)
+                .await;
+        }
+        let rep = self
+            .client
+            .post(self.pulls_url())
+            .json(&json_body)
+            .send()
+            .await
+            .context("failed to send pull request")?
+            .successful_status()
+            .await
+            .context("received unexpected response")?;
+        let git_pr = self.pr_from_response(rep).await?;
+        self.label_created_pr(pr, git_pr).await
+    }
+
+    async fn label_created_pr(&self, pr: &Pr, git_pr: GitPr) -> anyhow::Result<GitPr> {
         info!("opened pr: {}", git_pr.html_url);
         self.add_labels(&pr.labels, git_pr.number)
             .await
@@ -702,7 +706,7 @@ impl GitClient {
         };
 
         let Some(expected) = expected_head else {
-            return created;
+            return self.label_created_pr(pr, created?).await;
         };
         let git_pr = match created {
             Ok(mr) => mr,
@@ -721,7 +725,7 @@ impl GitClient {
             git_pr.html_url,
             git_pr.head.sha
         );
-        Ok(git_pr)
+        self.label_created_pr(pr, git_pr).await
     }
 
     /// Recover a lost create response without closing or relabeling an ambiguous match.
@@ -768,6 +772,13 @@ impl GitClient {
             "cannot confirm the release at {} (head {})",
             mr.web_url,
             mr.sha
+        );
+        // GitLab's add_labels has no SHA precondition. A recovered MR can
+        // move after this lookup, so only confirm effects already visible.
+        anyhow::ensure!(
+            pr.labels.iter().all(|label| mr.labels.contains(label)),
+            "recovered merge request {} at {expected} is missing labels. Rerun release-pr to update the existing request",
+            mr.web_url
         );
         Ok(mr.into())
     }

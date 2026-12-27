@@ -63,6 +63,79 @@ async fn gitlab_mr_recovers_the_exact_release_after_an_unknown_outcome() {
     }
 }
 
+/// A confirmed creation still applies configured labels to the new MR.
+#[tokio::test]
+async fn gitlab_mr_labels_a_confirmed_create() {
+    let server = MockServer::start().await;
+    let candidate = gitlab_mr_response();
+    Mock::given(method("POST"))
+        .and(path(MRS))
+        .respond_with(ResponseTemplate::new(201).set_body_json(&candidate))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{MRS}/{}", candidate["iid"])))
+        .and(wiremock::matchers::body_json(
+            json!({"add_labels":"release"}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut pr = release_mr();
+    pr.labels.push("release".into());
+    let mr = gitlab_client(&server)
+        .open_pr_waiting_for_branch(&pr, &[], Some("abc"))
+        .await
+        .unwrap();
+    assert_eq!(mr.head.sha, "abc");
+}
+
+/// A lost create response must not authorize a label write after the
+/// recovered request has advanced to another commit.
+#[tokio::test]
+async fn gitlab_mr_recovery_does_not_label_a_moved_head() {
+    let candidate = opened_mr();
+    let server = lost_response(502, json!([candidate])).await;
+    let mut moved = candidate.clone();
+    moved["sha"] = json!("def");
+    Mock::given(method("PUT"))
+        .and(path(format!("{MRS}/{}", candidate["iid"])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(moved))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let mut pr = release_mr();
+    pr.labels.push("release".into());
+    let error = gitlab_client(&server)
+        .open_pr_waiting_for_branch(&pr, &[Duration::ZERO], Some("abc"))
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(candidate["web_url"].as_str().unwrap()),
+        "{message}"
+    );
+    assert!(message.contains("missing labels"), "{message}");
+}
+
+/// Extra labels from other users do not require a write on recovery.
+#[tokio::test]
+async fn gitlab_mr_recovery_accepts_existing_labels_without_writing() {
+    let mut candidate = opened_mr();
+    candidate["labels"] = json!(["team", "release"]);
+    let server = lost_response(201, json!([candidate])).await;
+    let mut pr = release_mr();
+    pr.labels.push("release".into());
+    let mr = gitlab_client(&server)
+        .open_pr_waiting_for_branch(&pr, &[Duration::ZERO], Some("abc"))
+        .await
+        .unwrap();
+    assert_eq!(mr.head.sha, "abc");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
 /// A custom template can add padding. Send and recover the same canonical title.
 #[tokio::test]
 async fn gitlab_mr_normalizes_the_title_before_create_and_recovery() {
