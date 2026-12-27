@@ -89,7 +89,13 @@ pub(crate) fn check_out(
     // invoking checkout last and keep its rules for every nested clone.
     let mut policy = transport_policy(release)?;
     policy.extend(transport_policy(working_copy)?);
-    check_out_level(release, Counterpart::Related(working_copy), None, &policy, mode)
+    check_out_level(
+        release,
+        Counterpart::Related(working_copy),
+        None,
+        &policy,
+        mode,
+    )
 }
 
 type TransportPolicy = BTreeMap<String, String>;

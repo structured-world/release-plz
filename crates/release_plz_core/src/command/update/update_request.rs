@@ -10,7 +10,9 @@ use cargo_metadata::{
 };
 use regex::Regex;
 
-use crate::{ChangelogRequest, ForgeType, GitClient, GitForge, RepoUrl, SubmoduleCheckout, fs_utils};
+use crate::{
+    ChangelogRequest, ForgeType, GitClient, GitForge, RepoUrl, SubmoduleCheckout, fs_utils,
+};
 
 use super::update_config::{PackageUpdateConfig, UpdateConfig};
 

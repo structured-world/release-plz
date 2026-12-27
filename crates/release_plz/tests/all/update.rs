@@ -3078,6 +3078,34 @@ fn git_only_update_tolerates_unresolvable_url_of_removed_submodule() {
     assert_git_only_patch_release(&temp_dir, &repo);
 }
 
+/// An uninitialized submodule with an unusable URL is optional even in `all`.
+#[test]
+fn git_only_update_warns_on_unresolvable_uninitialized_submodule() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let repo = git_only_app(temp_dir.path(), "");
+    fs_err::write(
+        repo.directory().join("release-plz.toml"),
+        "[workspace]\ngit_only = true\npublish = false\nsemver_check = false\n\
+         git_only_submodules = \"all\"\n",
+    )
+    .unwrap();
+    release_with_unresolvable_url(&repo, &dep);
+    repo.git(&["submodule", "deinit", "-f", "dep"]).unwrap();
+    change_app(&repo);
+
+    let output = git_only_update_cmd(&temp_dir, &repo)
+        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
+        .assert()
+        .success();
+    let logs = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        logs.contains("cannot resolve release URL of submodule dep"),
+        "{logs}"
+    );
+    assert_patch_version(&repo, "Cargo.toml");
+}
+
 /// A mirror can provide the recorded commit even if the old URL is unusable.
 #[test]
 fn git_only_update_uses_a_mirror_for_an_unresolvable_url() {
@@ -3174,14 +3202,20 @@ fn git_only_update_with_all_submodules_reconstructs_uninitialized_ones() {
     assert_git_only_patch_release_of(&temp_dir, &repo, "app/Cargo.toml");
 }
 
-/// With `git_only_submodules = "none"`, no submodule is checked out: the
-/// reconstruction attempts none, where the default checks out the one the
-/// working copy has initialized.
+/// Only `all` tries an uninitialized child of an initialized submodule.
+/// With `none`, even the parent must be left alone.
 #[test]
-fn git_only_update_with_no_submodules_checks_out_none() {
-    for (strategy, checked_out) in [("none", false), ("initialized", true)] {
+fn git_only_update_applies_submodule_strategy_at_every_level() {
+    for (strategy, parent, child) in [
+        ("none", false, false),
+        ("initialized", true, false),
+        ("all", true, true),
+    ] {
         let temp_dir = Utf8TempDir::new().unwrap();
+        let inner = crate_repo(&temp_dir.path().join("inner"), "inner", "");
         let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+        add_submodule(&dep, inner.directory(), "inner");
+        dep.add_all_and_commit("add inner").unwrap();
         let repo = git_only_app(temp_dir.path(), "");
         fs_err::write(
             repo.directory().join("release-plz.toml"),
@@ -3194,23 +3228,23 @@ fn git_only_update_with_no_submodules_checks_out_none() {
         add_submodule(&repo, dep.directory(), "vendor/dep");
         release_then_fix(&repo);
 
-        let output = release_plz_cmd(&temp_dir.path().join("target"))
-            .current_dir(repo.directory())
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
-            .env("GIT_CONFIG_VALUE_0", "always")
+        assert!(!repo.directory().join("vendor/dep/inner/.git").exists());
+        let output = git_only_update_cmd(&temp_dir, &repo)
             .env("RELEASE_PLZ_LOG", "release_plz_core=debug")
-            .arg("update")
             .assert()
-            .success()
-            .get_output()
-            .clone();
-        let logs = String::from_utf8(output.stderr).unwrap();
+            .success();
+        let logs = String::from_utf8_lossy(&output.get_output().stderr);
         assert_eq!(
             logs.contains("checking out submodule vendor/dep"),
-            checked_out,
+            parent,
             "{strategy}: {logs}"
         );
+        assert_eq!(
+            logs.contains("checking out submodule inner"),
+            child,
+            "{strategy}: {logs}"
+        );
+        assert_patch_version(&repo, "Cargo.toml");
     }
 }
 
