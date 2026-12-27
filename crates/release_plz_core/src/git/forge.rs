@@ -581,7 +581,15 @@ impl GitClient {
 
     #[instrument(skip(self, pr))]
     pub async fn open_pr(&self, pr: &Pr) -> anyhow::Result<GitPr> {
-        self.open_pr_waiting_for_branch(pr, &GITLAB_PUSHED_BRANCH_WAITS)
+        self.open_pr_at(pr, None).await
+    }
+
+    pub(crate) async fn open_pr_at(
+        &self,
+        pr: &Pr,
+        expected_head: Option<&str>,
+    ) -> anyhow::Result<GitPr> {
+        self.open_pr_waiting_for_branch(pr, &GITLAB_PUSHED_BRANCH_WAITS, expected_head)
             .await
     }
 
@@ -591,6 +599,7 @@ impl GitClient {
         &self,
         pr: &Pr,
         waits: &[Duration],
+        expected_head: Option<&str>,
     ) -> anyhow::Result<GitPr> {
         debug!("Opening PR in {}", self.remote.owner_slash_repo());
 
@@ -656,6 +665,15 @@ impl GitClient {
 
         let git_pr = self.pr_from_response(rep).await?;
 
+        // The source branch can move while GitLab processes the push.
+        if let Some(expected) = expected_head {
+            anyhow::ensure!(
+                git_pr.head.sha == expected,
+                "merge request {} opened at {}, expected pushed commit {expected}",
+                git_pr.html_url,
+                git_pr.head.sha
+            );
+        }
         info!("opened pr: {}", git_pr.html_url);
         self.add_labels(&pr.labels, git_pr.number)
             .await
@@ -1360,7 +1378,7 @@ mod tests {
         let client = gitlab_client(&server);
 
         let mr = client
-            .open_pr_waiting_for_branch(&release_mr(), &[Duration::ZERO; 3])
+            .open_pr_waiting_for_branch(&release_mr(), &[Duration::ZERO; 3], Some("abc"))
             .await
             .unwrap();
 
@@ -1395,7 +1413,7 @@ mod tests {
             let client = gitlab_client(&server);
 
             let error = client
-                .open_pr_waiting_for_branch(&release_mr(), &[Duration::ZERO; 2])
+                .open_pr_waiting_for_branch(&release_mr(), &[Duration::ZERO; 2], Some("abc"))
                 .await
                 .unwrap_err();
 
