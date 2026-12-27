@@ -665,14 +665,19 @@ impl GitClient {
 
         let git_pr = self.pr_from_response(rep).await?;
 
-        // The source branch can move while GitLab processes the push.
-        if let Some(expected) = expected_head {
-            anyhow::ensure!(
-                git_pr.head.sha == expected,
+        // A moved branch would leave a rejected release in the next run's
+        // list of open requests. Close only the request this POST created.
+        if let Some(expected) = expected_head
+            && git_pr.head.sha != expected
+        {
+            let mismatch = format!(
                 "merge request {} opened at {}, expected pushed commit {expected}",
-                git_pr.html_url,
-                git_pr.head.sha
+                git_pr.html_url, git_pr.head.sha
             );
+            self.close_pr(git_pr.number)
+                .await
+                .with_context(|| format!("{mismatch}. Check the merge request before retrying"))?;
+            anyhow::bail!("{mismatch}. The merge request was closed");
         }
         info!("opened pr: {}", git_pr.html_url);
         self.add_labels(&pr.labels, git_pr.number)

@@ -7,12 +7,25 @@ use secrecy::SecretString;
 use serde_json::json;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{body_json, method, path},
 };
 
 /// A branch can move between GitLab's initial refusal and its acceptance.
 #[tokio::test]
 async fn gitlab_mr_rejects_a_different_commit_before_labeling() {
+    let message = reject_moved_branch(200).await;
+    assert!(message.contains("closed"), "{message}");
+}
+
+/// A failed close must identify the request that still needs attention.
+#[tokio::test]
+async fn gitlab_mr_reports_when_the_rejected_request_cannot_be_closed() {
+    let message = reject_moved_branch(403).await;
+    assert!(message.contains("cannot close"), "{message}");
+    assert!(message.contains("403"), "{message}");
+}
+
+async fn reject_moved_branch(close_status: u16) -> String {
     let dir = Utf8TempDir::new().unwrap();
     let repo = Repo::init(dir.path());
     let remote = Utf8TempDir::new().unwrap();
@@ -43,6 +56,13 @@ async fn gitlab_mr_rejects_a_different_commit_before_labeling() {
         .expect(1)
         .mount(&server)
         .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{endpoint}/7")))
+        .and(body_json(json!({"state_event": "close"})))
+        .respond_with(ResponseTemplate::new(close_status))
+        .expect(1)
+        .mount(&server)
+        .await;
     let client = GitClient::new(GitForge::Gitlab(GitLab {
         remote: Remote {
             owner: "group".into(),
@@ -69,5 +89,7 @@ async fn gitlab_mr_rejects_a_different_commit_before_labeling() {
         "{message}"
     );
     assert!(message.contains(&previous), "{message}");
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert!(message.contains("/merge_requests/7"), "{message}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    message
 }
