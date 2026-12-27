@@ -1036,6 +1036,24 @@ fn git_only_update_reconstructs_initialized_submodules() {
     assert_git_only_patch_release(&temp_dir, &repo);
 }
 
+/// Cargo can list this package despite the stale section's missing URL value.
+/// Without a gitlink, reconstruction must not try to interpret that value.
+#[test]
+fn git_only_update_ignores_invalid_gitmodules_without_gitlinks() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let repo = git_only_app(temp_dir.path(), "");
+    let path = repo.directory().join(".gitmodules");
+    fs_err::write(&path, "[submodule \"stale\"]\npath = dep\nurl\n").unwrap();
+    generate_lockfile(repo.directory());
+    repo.add_all_and_commit("chore: track stale metadata")
+        .unwrap();
+    repo.tag_lightweight("v0.1.0").unwrap();
+    fs_err::remove_file(path).unwrap();
+    change_app(&repo);
+
+    assert_git_only_patch_release(&temp_dir, &repo);
+}
+
 /// A submodule path is used verbatim, so one with repeated spaces and glob
 /// characters is still checked out in the release.
 #[test]
@@ -1805,6 +1823,8 @@ fn git_only_update_withholds_urls_rewritten_by_git() {
             "url.https://host.invalid/PATHSECRET/.insteadOf",
         )
         .env("GIT_CONFIG_VALUE_1", "https://alias.invalid/")
+        .env("GIT_ALLOW_PROTOCOL", "file:https")
+        .env("LC_ALL", "C")
         .arg("update")
         .assert()
         .success()
@@ -1812,7 +1832,52 @@ fn git_only_update_withholds_urls_rewritten_by_git() {
         .clone();
     let logs = String::from_utf8(output.stderr).unwrap();
     assert!(logs.contains("cannot check out submodule extra"), "{logs}");
+    // Transport refusal would never exercise the rewritten URL in Git's error.
+    assert!(!logs.contains("transport 'https' not allowed"), "{logs}");
+    assert!(logs.contains("<submodule URL>"), "{logs}");
     assert!(!logs.contains("PATHSECRET"), "{logs}");
+}
+
+fn release_with_unresolvable_url(repo: &Repo, dep: &Repo) {
+    add_submodule(repo, dep.directory(), "dep");
+    repo.git(&[
+        "config",
+        "-f",
+        ".gitmodules",
+        "submodule.dep.url",
+        &format!("{}dep", "../".repeat(64)),
+    ])
+    .unwrap();
+    generate_lockfile(repo.directory());
+    repo.add_all_and_commit("chore: add dep").unwrap();
+    repo.tag_lightweight("v0.1.0").unwrap();
+}
+
+/// An unusable relative URL of a removed submodule only warrants a warning.
+#[test]
+fn git_only_update_tolerates_unresolvable_url_of_removed_submodule() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let repo = git_only_app(temp_dir.path(), "");
+    release_with_unresolvable_url(&repo, &dep);
+    repo.git(&["rm", "dep"]).unwrap();
+    change_app(&repo);
+
+    assert_git_only_patch_release(&temp_dir, &repo);
+}
+
+/// A mirror can provide the recorded commit even if the old URL is unusable.
+#[test]
+fn git_only_update_uses_a_mirror_for_an_unresolvable_url() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let repo = git_only_app(temp_dir.path(), "dep = { path = \"dep\" }");
+    release_with_unresolvable_url(&repo, &dep);
+    repo.git(&["submodule", "set-url", "dep", dep.directory().as_str()])
+        .unwrap();
+    change_app(&repo);
+
+    assert_git_only_patch_release(&temp_dir, &repo);
 }
 
 /// A submodule removed after the release that nothing needs is optional all

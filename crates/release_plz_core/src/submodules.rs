@@ -72,11 +72,10 @@ fn check_out_level(
     working_copy: Option<&Utf8Path>,
     released_url: Option<&str>,
 ) -> anyhow::Result<()> {
-    let declared = declared(&release.join(".gitmodules"))?;
+    let declared = declared(release)?;
     if declared.is_empty() {
         return Ok(());
     }
-    let gitlinks = gitlinks(release)?;
     let current = match working_copy {
         Some(dir) => declared_with_config(dir)?,
         None => BTreeMap::new(),
@@ -84,19 +83,14 @@ fn check_out_level(
     // Relative URLs resolve against the superproject's remote, as git does.
     // A checkout cloned from the working copy has that copy as its remote,
     // so without a counterpart the URL the release records stands in.
-    let base = match (working_copy, released_url) {
-        (Some(dir), _) => anchored(dir, remote_url(dir)?),
-        (None, Some(url)) => url.to_owned(),
-        (None, None) => remote_url(release)?,
+    let base = match working_copy {
+        Some(dir) => Some(anchored(dir, remote_url(dir)?)),
+        None => released_url.map(str::to_owned),
     };
 
     let mut required = Vec::new();
     let mut optional = Vec::new();
     for (name, submodule) in &declared {
-        // A `.gitmodules` entry without a gitlink is not a submodule.
-        if !gitlinks.contains(&submodule.path) {
-            continue;
-        }
         // Git ignores such a name (and checks out nothing); it would also
         // place the module's repository outside `modules/`.
         if !is_valid_name(name) {
@@ -109,7 +103,21 @@ fn check_out_level(
             warn!("submodule {name} of the release has no URL; it is not checked out");
             continue;
         };
-        let released = || resolve_url(&base, released_url);
+        let released = || match &base {
+            Some(base) => resolve_url(base, released_url),
+            // A mirror's local path is not a base for historical relative URLs.
+            None if released_url.starts_with("./") || released_url.starts_with("../") => {
+                anyhow::bail!("missing parent URL for relative submodule URL")
+            }
+            None => Ok(released_url.clone()),
+        };
+        let optional_url = || {
+            released()
+                .inspect_err(|error| {
+                    warn!("cannot resolve release URL of submodule {name}: {error:#}");
+                })
+                .ok()
+        };
         let selected = |sources, counterpart, released_url| Selected {
             name,
             path: &submodule.path,
@@ -136,7 +144,9 @@ fn check_out_level(
                 .or_else(|| only(renamed().filter(same_path)))
         });
         let Some((current, configured)) = matched else {
-            let released = released()?;
+            let Some(released) = optional_url() else {
+                continue;
+            };
             optional.push(selected(
                 vec![Source::Url(released.clone())],
                 None,
@@ -177,9 +187,10 @@ fn check_out_level(
             // the released commit, or a replacement. Having the commit does not
             // tell them apart (a checkout fetched from the new repository keeps
             // the old objects), so its nested state does not apply either way.
-            let released = released()?;
-            let sources = vec![Source::WorkingCopy(checkout), Source::Url(released.clone())];
-            optional.push(selected(sources, None, Some(released)));
+            let released = optional_url();
+            let mut sources = vec![Source::WorkingCopy(checkout)];
+            sources.extend(released.iter().cloned().map(Source::Url));
+            optional.push(selected(sources, None, released));
         }
     }
 
@@ -337,15 +348,21 @@ fn add_config(command: &mut Command, entries: &[(&str, &str)]) -> anyhow::Result
     Ok(())
 }
 
-/// The submodules a `.gitmodules` file declares, empty if there is none.
-fn declared(gitmodules: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>> {
-    if !gitmodules.exists() {
+/// Only indexed gitlinks need declarations. A stale `.gitmodules` can be
+/// malformed even when the repository has no submodules left.
+fn declared(repo: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>> {
+    let gitmodules = repo.join(".gitmodules");
+    if !gitmodules.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    let gitlinks = gitlinks(repo)?;
+    if gitlinks.is_empty() {
         return Ok(BTreeMap::new());
     }
     let mut command = Command::new("git");
     command
         .args(["config", "-z", "-f"])
-        .arg(gitmodules)
+        .arg(&gitmodules)
         .args(["--get-regexp", r"^submodule\..*\.(path|url)$"]);
     let Some(entries) = run_optional(command, &format!("reading {gitmodules}"))? else {
         return Ok(BTreeMap::new());
@@ -371,6 +388,7 @@ fn declared(gitmodules: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>>
             urls.insert(name.to_owned(), value.to_owned());
         }
     }
+    declared.retain(|_, submodule| gitlinks.contains(&submodule.path));
     for (name, url) in urls {
         if let Some(submodule) = declared.get_mut(&name) {
             submodule.url = Some(url);
@@ -384,14 +402,11 @@ fn declared(gitmodules: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>>
 fn declared_with_config(
     dir: &Utf8Path,
 ) -> anyhow::Result<BTreeMap<String, (Declared, Option<String>)>> {
-    let gitlinks = gitlinks(dir)?;
-    declared(&dir.join(".gitmodules"))?
+    declared(dir)?
         .into_iter()
-        // A section left behind by a removed gitlink is not a submodule.
-        .filter(|(_, submodule)| gitlinks.contains(&submodule.path))
         .map(|(name, submodule)| {
-            let configured = config(dir, &format!("submodule.{name}.url"))?
-                .map(|url| anchored(dir, url));
+            let configured =
+                config(dir, &format!("submodule.{name}.url"))?.map(|url| anchored(dir, url));
             Ok((name, (submodule, configured)))
         })
         .collect()
@@ -542,11 +557,21 @@ fn without_userinfo(url: &str) -> Option<String> {
 /// the userinfo and query of any other `scheme://` URL.
 fn redact(text: &str, urls: &[&str]) -> String {
     let mut text = text.to_owned();
-    // Any form git takes, scp-like ones included, which it repeats verbatim.
-    for url in urls.iter().filter(|url| !url.is_empty()) {
-        for form in std::iter::once((*url).to_owned()).chain(without_userinfo(url)) {
-            text = text.replace(&form, "<submodule URL>");
-        }
+    // An insteadOf rewrite can extend the original URL with a private path.
+    // Match longer forms first, including those Git prints without userinfo.
+    let stripped: Vec<_> = urls
+        .iter()
+        .filter_map(|url| without_userinfo(url))
+        .collect();
+    let mut forms: Vec<_> = urls
+        .iter()
+        .copied()
+        .chain(stripped.iter().map(String::as_str))
+        .filter(|form| !form.is_empty())
+        .collect();
+    forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.len()));
+    for form in forms {
+        text = text.replace(form, "<submodule URL>");
     }
     let mut redacted = String::with_capacity(text.len());
     let mut rest = text.as_str();
@@ -623,6 +648,9 @@ fn run_optional(mut command: Command, description: &str) -> anyhow::Result<Optio
         _ => anyhow::bail!("{description} failed: {}", stderr(&output, &[])),
     }
 }
+
+#[cfg(test)]
+mod regression_tests;
 
 #[cfg(test)]
 mod tests {
