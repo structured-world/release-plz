@@ -1,7 +1,7 @@
 //! Submodules of a release reconstructed in a worktree, where git leaves every
 //! submodule directory empty.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::process::Command;
 
 use anyhow::Context;
@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 /// A submodule as a `.gitmodules` file declares it, keyed by its name.
 struct Declared {
     path: String,
+    commit: String,
     url: Option<String>,
 }
 
@@ -21,13 +22,15 @@ enum Source {
     WorkingCopy(Utf8PathBuf),
     /// A repository URL.
     Url(String),
+    /// Report this failure only if the earlier sources could not supply the commit.
+    Unresolved(anyhow::Error),
 }
 
 impl Source {
     fn describe(&self) -> &'static str {
         match self {
             Self::WorkingCopy(_) => "the working copy",
-            Self::Url(_) => "its URL",
+            Self::Url(_) | Self::Unresolved(_) => "its URL",
         }
     }
 }
@@ -36,6 +39,7 @@ impl Source {
 struct Selected<'a> {
     name: &'a str,
     path: &'a str,
+    commit: &'a str,
     /// Tried in order until one has the commit the release records.
     sources: Vec<Source>,
     /// The working copy's checkout of the same repository, which decides
@@ -59,7 +63,8 @@ struct Selected<'a> {
 /// release that needs it fails later with Cargo's error anyway. Those the
 /// working copy declares but leaves uninitialized stay so. Nested submodules
 /// follow the same rules against the working copy's checkout of the same
-/// repository. No git configuration is written.
+/// repository. A mirror preserves that choice when the checked-out branch
+/// shares history with the release. No git configuration is written.
 pub(crate) fn check_out(release: &Utf8Path, working_copy: &Utf8Path) -> anyhow::Result<()> {
     check_out_level(release, Some(working_copy), None)
 }
@@ -89,26 +94,67 @@ fn check_out_level(
     };
 
     let (required, optional) =
-        select_submodules(&declared, &current, working_copy, base.as_deref())?;
+        select_submodules(&declared, &current, working_copy, base.as_deref());
+    // A clone subprocess does not inherit repository-local transport settings.
+    let file_policy = match config(release, "protocol.file.allow")? {
+        Some(policy) => Some(policy),
+        None => config(release, "protocol.allow")?,
+    };
     for submodule in &required {
-        check_out_tree(release, submodule)?;
+        check_out_tree(release, submodule, file_policy.as_deref())?;
     }
     // Optional all the way down: whatever fails below one only warns.
     for submodule in &optional {
-        if let Err(error) = check_out_tree(release, submodule) {
+        if let Err(error) = check_out_tree(release, submodule, file_policy.as_deref()) {
             warn!("{error:?}");
         }
     }
     Ok(())
 }
 
-fn check_out_tree(release: &Utf8Path, submodule: &Selected<'_>) -> anyhow::Result<()> {
-    check_out_submodule(release, submodule)?;
+fn check_out_tree(
+    release: &Utf8Path,
+    submodule: &Selected<'_>,
+    file_policy: Option<&str>,
+) -> anyhow::Result<()> {
+    check_out_submodule(release, submodule, file_policy)?;
     check_out_level(
         &release.join(submodule.path),
         submodule.counterpart.as_deref(),
         submodule.released_url.as_deref(),
     )
+}
+
+// A replacement can retain old objects after fetch. Only a related HEAD
+// makes the current nested checkout relevant to the released history.
+fn shares_history(checkout: &Utf8Path, commit: &str) -> bool {
+    git(checkout)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["merge-base", commit, "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn matching_section<'a>(
+    name: &str,
+    submodule: &Declared,
+    declared: &BTreeMap<String, Declared>,
+    current: &'a BTreeMap<String, (Declared, Option<String>)>,
+) -> Option<&'a (Declared, Option<String>)> {
+    // A name still present in the release cannot be another module's rename.
+    current.get(name).or_else(|| {
+        let renamed = || {
+            current
+                .iter()
+                .filter(|(name, _)| !declared.contains_key(*name))
+                .map(|(_, section)| section)
+        };
+        let same_url = |(c, _): &&(Declared, Option<String>)| c.url == submodule.url;
+        let same_path = |(c, _): &&(Declared, Option<String>)| c.path == submodule.path;
+        only(renamed().filter(|c| same_url(c) && same_path(c)))
+            .or_else(|| only(renamed().filter(same_url)))
+            .or_else(|| only(renamed().filter(same_path)))
+    })
 }
 
 /// Select required and optional checkouts before fetching any of them.
@@ -117,7 +163,7 @@ fn select_submodules<'a>(
     current: &BTreeMap<String, (Declared, Option<String>)>,
     working_copy: Option<&Utf8Path>,
     base: Option<&str>,
-) -> anyhow::Result<(Vec<Selected<'a>>, Vec<Selected<'a>>)> {
+) -> (Vec<Selected<'a>>, Vec<Selected<'a>>) {
     let mut required = Vec::new();
     let mut optional = Vec::new();
     for (name, submodule) in declared {
@@ -151,28 +197,12 @@ fn select_submodules<'a>(
         let selected = |sources, counterpart, released_url| Selected {
             name,
             path: &submodule.path,
+            commit: &submodule.commit,
             sources,
             counterpart,
             released_url,
         };
-        // Matched by name; a section renamed since is the same submodule when
-        // it alone has the same URL, preferably at the same path, or else
-        // alone is at the same path. A section whose name the release
-        // declares is that submodule, not this one renamed.
-        let matched = current.get(name.as_str()).or_else(|| {
-            let renamed = || {
-                current
-                    .iter()
-                    .filter(|(name, _)| !declared.contains_key(*name))
-                    .map(|(_, section)| section)
-            };
-            let same_url =
-                |(c, _): &&(Declared, Option<String>)| c.url.as_ref() == Some(released_url);
-            let same_path = |(c, _): &&(Declared, Option<String>)| c.path == submodule.path;
-            only(renamed().filter(|c| same_url(c) && same_path(c)))
-                .or_else(|| only(renamed().filter(same_url)))
-                .or_else(|| only(renamed().filter(same_path)))
-        });
+        let matched = matching_section(name, submodule, declared, current);
         let Some((current, configured)) = matched else {
             let Some(released) = optional_url() else {
                 continue;
@@ -198,41 +228,70 @@ fn select_submodules<'a>(
             // The working copy can lack the released commit, e.g. in a shallow
             // checkout; its configured URL can then still have it, and when
             // that overrides the recorded one, the recorded one can.
-            let released = released()?;
-            let overridden = configured.as_ref().filter(|url| **url != released);
+            let released = released();
+            let overridden = configured
+                .as_ref()
+                .filter(|url| Some(*url) != released.as_ref().ok());
             let mut sources = vec![Source::WorkingCopy(checkout.clone())];
             if let Some(url) = overridden {
                 sources.push(Source::Url(url.clone()));
             }
-            sources.push(Source::Url(released.clone()));
-            // A checkout of the overriding repository, like one fetched from
-            // another URL below, says nothing of the released nested state.
-            let submodule = match overridden {
-                None => selected(sources, Some(checkout), None),
-                Some(_) => selected(sources, None, Some(released)),
+            let counterpart = overridden.is_none() || shares_history(&checkout, &submodule.commit);
+            let parent_url = match released {
+                Ok(url) => {
+                    sources.push(Source::Url(url.clone()));
+                    Some(url)
+                }
+                Err(error) => {
+                    sources.push(Source::Unresolved(error));
+                    None
+                }
             };
-            required.push(submodule);
+            required.push(selected(
+                sources,
+                counterpart.then_some(checkout),
+                parent_url,
+            ));
         } else {
-            // Another URL: a mirror of the same history, whose checkout can have
-            // the released commit, or a replacement. Having the commit does not
-            // tell them apart (a checkout fetched from the new repository keeps
-            // the old objects), so its nested state does not apply either way.
             let released = optional_url();
+            let counterpart =
+                shares_history(&checkout, &submodule.commit).then(|| checkout.clone());
             let mut sources = vec![Source::WorkingCopy(checkout)];
             sources.extend(released.iter().cloned().map(Source::Url));
-            optional.push(selected(sources, None, released));
+            optional.push(selected(sources, counterpart, released));
         }
     }
 
-    Ok((required, optional))
+    (required, optional)
 }
 
 /// Check out one submodule of `repo` at the commit `repo` records, from the
 /// first of its sources that has it.
-fn check_out_submodule(repo: &Utf8Path, submodule: &Selected<'_>) -> anyhow::Result<()> {
+fn check_out_submodule(
+    repo: &Utf8Path,
+    submodule: &Selected<'_>,
+    file_policy: Option<&str>,
+) -> anyhow::Result<()> {
+    // A dot names the shared modules directory, so even cleanup would affect siblings.
+    anyhow::ensure!(
+        submodule
+            .name
+            .split(['/', '\\'])
+            .any(|part| !matches!(part, "" | ".")),
+        "cannot check out submodule {} without a distinct module directory",
+        submodule.path
+    );
     let mut failures = Vec::new();
     for source in &submodule.sources {
-        match update(repo, submodule, source) {
+        let (url, policy) = match source {
+            Source::WorkingCopy(dir) => (dir.as_str(), Some(file_policy.unwrap_or("always"))),
+            Source::Url(url) => (url.as_str(), file_policy),
+            Source::Unresolved(error) => {
+                failures.push(format!("from its URL: {error:#}"));
+                continue;
+            }
+        };
+        match update(repo, submodule, url, policy) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 debug!("{error:?}");
@@ -250,12 +309,13 @@ fn check_out_submodule(repo: &Utf8Path, submodule: &Selected<'_>) -> anyhow::Res
 
 /// Check out `submodule` in `repo` from `source`, whatever update procedure is
 /// configured for it.
-fn update(repo: &Utf8Path, submodule: &Selected<'_>, source: &Source) -> anyhow::Result<()> {
-    debug!(
-        "checking out submodule {} in {repo} from {}",
-        submodule.path,
-        source.describe()
-    );
+fn update(
+    repo: &Utf8Path,
+    submodule: &Selected<'_>,
+    url: &str,
+    file_policy: Option<&str>,
+) -> anyhow::Result<()> {
+    debug!("checking out submodule {} in {repo}", submodule.path);
     let mut command = git(repo);
     // Without `--init`, git reads the URL and the active state from this
     // configuration instead of writing them into the repository's. Keys and
@@ -263,18 +323,9 @@ fn update(repo: &Utf8Path, submodule: &Selected<'_>, source: &Source) -> anyhow:
     // and the URL can carry credentials.
     let url_key = format!("submodule.{}.url", submodule.name);
     let active_key = format!("submodule.{}.active", submodule.name);
-    let mut config = vec![(active_key.as_str(), "true")];
-    match source {
-        Source::WorkingCopy(dir) => {
-            config.push((url_key.as_str(), dir.as_str()));
-            // A path to the user's own checkout, chosen here, not by `.gitmodules`.
-            config.push(("protocol.file.allow", "always"));
-        }
-        // Git's own transport policy applies: a local path or `file://` URL a
-        // `.gitmodules` names is refused unless the user allows it
-        // (`protocol.file.allow`, restricted since CVE-2022-39253), as the
-        // repository's content must not choose local repositories to clone.
-        Source::Url(url) => config.push((url_key.as_str(), url)),
+    let mut config = vec![(active_key.as_str(), "true"), (url_key.as_str(), url)];
+    if let Some(policy) = file_policy {
+        config.push(("protocol.file.allow", policy));
     }
     add_config(&mut command, &config)?;
     // Paths are literal, not patterns.
@@ -288,18 +339,35 @@ fn update(repo: &Utf8Path, submodule: &Selected<'_>, source: &Source) -> anyhow:
     command.arg(submodule.path);
     // A URL can carry a token in its path or query, which only it reveals,
     // and git reports it as an `insteadOf` rule rewrote it.
-    let withheld = || match source {
-        Source::WorkingCopy(_) => Vec::new(),
-        Source::Url(url) => std::iter::once(url.clone())
+    let withheld = || {
+        std::iter::once(url.to_owned())
             .chain(rewritten(repo, url).filter(|rewritten| rewritten != url))
-            .collect(),
+            .collect()
     };
     run_with(
         command,
         &format!("git submodule update of {}", submodule.path),
         withheld,
-    )
-    .map(drop)
+    )?;
+    // Git can exit successfully after skipping an uninitialized path.
+    // Without its own .git, rev-parse would read the parent repository.
+    let checkout = repo.join(submodule.path);
+    anyhow::ensure!(
+        checkout.join(".git").try_exists()?,
+        "Git skipped {}",
+        submodule.path
+    );
+    let mut head = git(&checkout);
+    head.args(["rev-parse", "--verify", "HEAD"]);
+    let actual = run(head, "git rev-parse HEAD")?;
+    anyhow::ensure!(
+        actual.trim_end() == submodule.commit,
+        "expected {} at {}, found {}",
+        submodule.commit,
+        submodule.path,
+        actual.trim_end()
+    );
+    Ok(())
 }
 
 /// `url` as git's `url.<base>.insteadOf` rules rewrite it, when git can tell.
@@ -386,10 +454,15 @@ fn declared(repo: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>> {
             .strip_prefix("submodule.")
             .with_context(|| format!("invalid key {key:?} in {gitmodules}"))?;
         if let Some(name) = key.strip_suffix(".path") {
+            let Some(commit) = gitlinks.get(value) else {
+                declared.remove(name);
+                continue;
+            };
             declared.insert(
                 name.to_owned(),
                 Declared {
                     path: value.to_owned(),
+                    commit: commit.clone(),
                     url: None,
                 },
             );
@@ -397,7 +470,6 @@ fn declared(repo: &Utf8Path) -> anyhow::Result<BTreeMap<String, Declared>> {
             urls.insert(name.to_owned(), value.to_owned());
         }
     }
-    declared.retain(|_, submodule| gitlinks.contains(&submodule.path));
     for (name, url) in urls {
         if let Some(submodule) = declared.get_mut(&name) {
             submodule.url = Some(url);
@@ -427,18 +499,25 @@ fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     items.next().is_none().then_some(item)
 }
 
-/// Paths of the gitlinks of the index of `repo`.
-fn gitlinks(repo: &Utf8Path) -> anyhow::Result<BTreeSet<String>> {
+/// Indexed gitlink paths and the exact commits they require.
+fn gitlinks(repo: &Utf8Path) -> anyhow::Result<BTreeMap<String, String>> {
     let mut command = git(repo);
     command.args(["ls-files", "--stage", "-z"]);
-    let index = run(command, "git ls-files")?;
-    Ok(index
-        .split_terminator('\0')
-        .filter_map(|entry| {
-            let (metadata, path) = entry.split_once('\t')?;
-            metadata.starts_with("160000 ").then(|| path.to_owned())
-        })
-        .collect())
+    let index = run_with(command, "git ls-files", Vec::new)?;
+    let mut links = BTreeMap::new();
+    // With -z ordinary filenames are arbitrary bytes. Decode only gitlinks.
+    for entry in index.split(|&byte| byte == 0) {
+        let Some(link) = entry.strip_prefix(b"160000 ") else {
+            continue;
+        };
+        let (metadata, path) = std::str::from_utf8(link)
+            .context("non-UTF-8 gitlink")?
+            .split_once('\t')
+            .context("missing gitlink path")?;
+        let (commit, _) = metadata.split_once(' ').context("missing gitlink stage")?;
+        links.insert(path.to_owned(), commit.to_owned());
+    }
+    Ok(links)
 }
 
 /// The URL of the remote git resolves relative submodule URLs against: the
@@ -576,6 +655,8 @@ fn redact(text: &str, urls: &[&str]) -> String {
         .iter()
         .copied()
         .chain(stripped.iter().map(String::as_str))
+        // A file transport failure can print just the local path.
+        .chain(urls.iter().filter_map(|url| url.strip_prefix("file://")))
         .filter(|form| !form.is_empty())
         .collect();
     forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.len()));
@@ -623,7 +704,8 @@ fn stderr(output: &std::process::Output, urls: &[&str]) -> String {
 /// and carry git's message with the credentials of the URLs it names
 /// removed.
 fn run(command: Command, description: &str) -> anyhow::Result<String> {
-    run_with(command, description, Vec::new)
+    String::from_utf8(run_with(command, description, Vec::new)?)
+        .with_context(|| format!("non-UTF-8 output of {description}"))
 }
 
 /// [`run`] a command given URLs, which its errors withhold wholly: `urls`
@@ -632,7 +714,7 @@ fn run_with(
     mut command: Command,
     description: &str,
     urls: impl FnOnce() -> Vec<String>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Vec<u8>> {
     let output = command
         .output()
         .with_context(|| format!("cannot run {description}"))?;
@@ -641,7 +723,7 @@ fn run_with(
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         anyhow::bail!("{description} failed: {}", stderr(&output, &urls));
     }
-    String::from_utf8(output.stdout).with_context(|| format!("non-UTF-8 output of {description}"))
+    Ok(output.stdout)
 }
 
 /// Run `command`, whose exit code 1 means nothing was found.

@@ -1935,6 +1935,66 @@ fn git_only_update_skips_uninitialized_nested_submodules() {
     assert_git_only_patch_release(&temp_dir, &repo);
 }
 
+/// A configured mirror of the same parent must preserve a nested opt-out.
+#[test]
+fn git_only_update_skips_uninitialized_nested_submodules_on_a_mirror() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let inner = crate_repo(&temp_dir.path().join("inner"), "inner", "");
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    add_submodule(&dep, inner.directory(), "inner");
+    dep.add_all_and_commit("add inner").unwrap();
+    let repo = git_only_app(temp_dir.path(), "dep = { path = \"vendor/dep\" }");
+    add_submodule(&repo, dep.directory(), "vendor/dep");
+    repo.git(&["config", "submodule.vendor/dep.url", "file:///mirror"])
+        .unwrap();
+    fs_err::remove_dir_all(inner.directory()).unwrap();
+    release_then_fix(&repo);
+    let trace = temp_dir.path().join("git.trace");
+    release_plz_cmd(&temp_dir.path().join("target"))
+        .current_dir(repo.directory())
+        .env("GIT_TRACE", &trace)
+        .arg("update")
+        .assert()
+        .success();
+    let calls = fs_err::read_to_string(trace).unwrap();
+    assert!(
+        calls.contains("submodule update --checkout -- vendor/dep"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("submodule update --checkout -- inner"),
+        "{calls}"
+    );
+}
+
+/// A token introduced by rewriting a working-copy path must not enter diagnostics.
+#[test]
+fn git_only_update_withholds_rewritten_checkout_paths() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let repo = git_only_app(temp_dir.path(), "dep = { path = \"dep\" }");
+    add_submodule(&repo, dep.directory(), "dep");
+    release_then_fix(&repo);
+    fs_err::remove_dir_all(dep.directory()).unwrap();
+    let checked_out = repo.directory().join("dep").canonicalize().unwrap();
+    let result = release_plz_cmd(&temp_dir.path().join("target"))
+        .current_dir(repo.directory())
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+        .env("GIT_CONFIG_VALUE_0", "always")
+        .env(
+            "GIT_CONFIG_KEY_1",
+            "url.file:///missing/PATHSECRET/dep.insteadOf",
+        )
+        .env("GIT_CONFIG_VALUE_1", checked_out)
+        .arg("update")
+        .assert()
+        .failure();
+    let logs = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(logs.contains("cannot check out submodule dep"), "{logs}");
+    assert!(!logs.contains("PATHSECRET"), "{logs}");
+}
+
 /// A nested submodule the working copy has checked out is checked out in the
 /// release too, as a dependency can live in it.
 #[test]
