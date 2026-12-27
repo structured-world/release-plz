@@ -102,6 +102,101 @@ fn an_explicit_file_denial_applies_to_the_local_copy() {
 }
 
 #[test]
+fn nested_local_checkout_respects_inherited_denial() {
+    // The parent has already been fetched over an allowed transport. Its
+    // initialized child must still respect the root's ban on local clones.
+    let dir = Utf8TempDir::new().unwrap();
+    let (release, current, _) = checkout_pair(&dir, "inner", "file:///missing/inner");
+    let error = super::check_out_level(
+        release.directory(),
+        Some(current.directory()),
+        Some("https://example.com/parent"),
+        Some("never"),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("transport 'file' not allowed"),
+        "{error:#}"
+    );
+    assert!(!dir.path().join("dep/.git").exists());
+}
+
+#[test]
+fn nested_urls_inherit_the_superprojects_file_permission() {
+    // Both modules disappeared from the working copy. Only the release knows their URLs.
+    let dir = Utf8TempDir::new().unwrap();
+    let release = Repo::init(dir.path());
+    let current = Utf8TempDir::new().unwrap();
+    Repo::init(current.path());
+    let parent = Utf8TempDir::new().unwrap();
+    let dep = Repo::init(parent.path());
+    let inner = Utf8TempDir::new().unwrap();
+    let child = Repo::init(inner.path());
+    let target = child.current_commit_hash().unwrap();
+    let inner_url = url::Url::from_directory_path(inner.path()).unwrap();
+    record_link(&dep, "inner", inner_url.as_str(), &target);
+    dep.git(&["commit", "-m", "add inner"]).unwrap();
+    let parent_url = url::Url::from_directory_path(parent.path()).unwrap();
+    record_link(
+        &release,
+        "dep",
+        parent_url.as_str(),
+        &dep.current_commit_hash().unwrap(),
+    );
+    release
+        .git(&["config", "protocol.file.allow", "always"])
+        .unwrap();
+
+    check_out(dir.path(), current.path()).unwrap();
+    let nested = dir.path().join("dep/dep");
+    assert!(nested.join(".git").exists());
+    assert_eq!(
+        git_cmd::git_in_dir(&nested, &["rev-parse", "HEAD"]).unwrap(),
+        target
+    );
+}
+
+#[test]
+fn a_mirror_does_not_redirect_a_removed_nested_module() {
+    // The mirror and the release share history, but only the original has a sibling inner.
+    let sources = Utf8TempDir::new().unwrap();
+    let inner = sources.path().join("inner");
+    fs_err::create_dir(&inner).unwrap();
+    let target = Repo::init(&inner).current_commit_hash().unwrap();
+    let url = url::Url::from_directory_path(sources.path().join("parent")).unwrap();
+    let dir = Utf8TempDir::new().unwrap();
+    let (release, current, dep) = checkout_pair(&dir, "dep", url.as_str());
+    record_link(&dep, "inner", "../inner", &target);
+    dep.git(&["commit", "-m", "add inner"]).unwrap();
+    record_link(
+        &release,
+        "dep",
+        url.as_str(),
+        &dep.current_commit_hash().unwrap(),
+    );
+    dep.git(&["rm", "--cached", "dep", ".gitmodules"]).unwrap();
+    fs_err::remove_file(dep.directory().join(".gitmodules")).unwrap();
+    dep.git(&["commit", "-m", "remove inner"]).unwrap();
+    let mirror = url::Url::from_directory_path(dir.path().join("mirrors/parent")).unwrap();
+    dep.git(&["remote", "add", "origin", mirror.as_str()])
+        .unwrap();
+    current
+        .git(&["config", "submodule.dep.url", mirror.as_str()])
+        .unwrap();
+    release
+        .git(&["config", "protocol.file.allow", "always"])
+        .unwrap();
+
+    check_out(dir.path(), current.directory()).unwrap();
+    let nested = dir.path().join("dep/dep");
+    assert!(nested.join(".git").exists());
+    assert_eq!(
+        git_cmd::git_in_dir(&nested, &["rev-parse", "HEAD"]).unwrap(),
+        target
+    );
+}
+
+#[test]
 fn skipped_checkout_does_not_count_as_success() {
     // A dot name can make Git exit successfully without creating dep/.git.
     let dir = Utf8TempDir::new().unwrap();

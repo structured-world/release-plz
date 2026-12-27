@@ -2411,6 +2411,10 @@ fn git_only_update_reconstructs_submodules_moved_to_a_mirror() {
 fn git_only_update_uses_the_mirror_when_the_checkout_is_shallow() {
     let temp_dir = Utf8TempDir::new().unwrap();
     let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    // The full mirror must restore the parent without fetching an opted-out child.
+    let inner = crate_repo(&temp_dir.path().join("inner"), "inner", "");
+    add_submodule(&dep, inner.directory(), "inner");
+    dep.add_all_and_commit("add optional inner").unwrap();
     let released = dep.current_commit_hash().unwrap();
     let repo = git_only_app(temp_dir.path(), "dep = { path = \"dep\" }");
     add_submodule(&repo, dep.directory(), "dep");
@@ -2461,7 +2465,21 @@ fn git_only_update_uses_the_mirror_when_the_checkout_is_shallow() {
     repo.add_all_and_commit("chore: switch to mirror").unwrap();
     change_app(&repo);
 
-    assert_git_only_patch_release(&temp_dir, &repo);
+    let trace = temp_dir.path().join("git.trace");
+    git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_TRACE", &trace)
+        .assert()
+        .success();
+    assert_patch_version(&repo, "Cargo.toml");
+    let calls = fs_err::read_to_string(trace).unwrap();
+    assert!(
+        calls.contains("submodule update --checkout -- dep"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("submodule update --checkout -- inner"),
+        "{calls}"
+    );
 }
 
 /// A submodule whose `.gitmodules` section was renamed after the release is
@@ -3000,15 +3018,21 @@ fn assert_git_only_patch_release(temp_dir: &Utf8TempDir, repo: &Repo) {
 
 /// `release-plz update` bumps the package of `manifest` to 0.1.1.
 fn assert_git_only_patch_release_of(temp_dir: &Utf8TempDir, repo: &Repo, manifest: &str) {
-    release_plz_cmd(&temp_dir.path().join("target"))
-        .current_dir(repo.directory())
+    git_only_update_cmd(temp_dir, repo).assert().success();
+    assert_patch_version(repo, manifest);
+}
+
+fn git_only_update_cmd(temp_dir: &Utf8TempDir, repo: &Repo) -> assert_cmd::Command {
+    let mut cmd = release_plz_cmd(&temp_dir.path().join("target"));
+    cmd.current_dir(repo.directory())
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
         .env("GIT_CONFIG_VALUE_0", "always")
-        .arg("update")
-        .assert()
-        .success();
+        .arg("update");
+    cmd
+}
 
+fn assert_patch_version(repo: &Repo, manifest: &str) {
     let manifest = fs_err::read_to_string(repo.directory().join(manifest)).unwrap();
     assert!(manifest.contains("version = \"0.1.1\""), "{manifest}");
 }

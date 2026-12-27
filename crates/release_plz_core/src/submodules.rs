@@ -19,7 +19,10 @@ struct Declared {
 enum Source {
     /// The working copy's checkout of the same repository: its history is
     /// already there, so nothing is fetched over the network.
-    WorkingCopy(Utf8PathBuf),
+    WorkingCopy {
+        path: Utf8PathBuf,
+        verify_history: bool,
+    },
     /// A repository URL.
     Url(String),
     /// Report this failure only if the earlier sources could not supply the commit.
@@ -29,7 +32,7 @@ enum Source {
 impl Source {
     fn describe(&self) -> &'static str {
         match self {
-            Self::WorkingCopy(_) => "the working copy",
+            Self::WorkingCopy { .. } => "the working copy",
             Self::Url(_) | Self::Unresolved(_) => "its URL",
         }
     }
@@ -42,12 +45,8 @@ struct Selected<'a> {
     commit: &'a str,
     /// Tried in order until one has the commit the release records.
     sources: Vec<Source>,
-    /// The working copy's checkout of the same repository, which decides
-    /// the nested submodules.
-    counterpart: Option<Utf8PathBuf>,
-    /// Without a counterpart, the URL the release records for the
-    /// submodule: its nested submodules' relative URLs resolve against it,
-    /// whichever source the checkout came from.
+    /// Resolve nested relative URLs against the recorded location even if
+    /// the checkout came from a mirror.
     released_url: Option<String>,
 }
 
@@ -66,16 +65,16 @@ struct Selected<'a> {
 /// repository. A mirror preserves that choice when the checked-out branch
 /// shares history with the release. No git configuration is written.
 pub(crate) fn check_out(release: &Utf8Path, working_copy: &Utf8Path) -> anyhow::Result<()> {
-    check_out_level(release, Some(working_copy), None)
+    check_out_level(release, Some(working_copy), None, None)
 }
 
-/// One level of [`check_out`]: `working_copy` is the working copy's checkout
-/// of the repository `release` checks out, if there is one; otherwise
-/// `released_url` is the URL the release records for it.
+/// The working copy determines which submodules are initialized. The release
+/// determines where its relative URLs point.
 fn check_out_level(
     release: &Utf8Path,
     working_copy: Option<&Utf8Path>,
     released_url: Option<&str>,
+    inherited_policy: Option<&str>,
 ) -> anyhow::Result<()> {
     let declared = declared(release)?;
     if declared.is_empty() {
@@ -85,27 +84,33 @@ fn check_out_level(
         Some(dir) => declared_with_config(dir)?,
         None => BTreeMap::new(),
     };
-    // Relative URLs resolve against the superproject's remote, as git does.
-    // A checkout cloned from the working copy has that copy as its remote,
-    // so without a counterpart the URL the release records stands in.
-    let base = match working_copy {
-        Some(dir) => Some(anchored(dir, remote_url(dir)?)),
-        None => released_url.map(str::to_owned),
+    let remote;
+    let base = match (released_url, working_copy) {
+        (None, Some(dir)) => {
+            remote = anchored(dir, remote_url(dir)?);
+            Some(remote.as_str())
+        }
+        _ => released_url,
     };
 
-    let (required, optional) =
-        select_submodules(&declared, &current, working_copy, base.as_deref());
-    // A clone subprocess does not inherit repository-local transport settings.
-    let file_policy = match config(release, "protocol.file.allow")? {
-        Some(policy) => Some(policy),
-        None => config(release, "protocol.allow")?,
+    let (required, optional) = select_submodules(&declared, &current, working_copy, base);
+    // Neither clone subprocesses nor their repositories inherit the
+    // superproject's local transport settings.
+    let local_policy = if inherited_policy.is_none() {
+        match config(release, "protocol.file.allow")? {
+            Some(policy) => Some(policy),
+            None => config(release, "protocol.allow")?,
+        }
+    } else {
+        None
     };
+    let file_policy = inherited_policy.or(local_policy.as_deref());
     for submodule in &required {
-        check_out_tree(release, submodule, file_policy.as_deref())?;
+        check_out_tree(release, submodule, file_policy)?;
     }
     // Optional all the way down: whatever fails below one only warns.
     for submodule in &optional {
-        if let Err(error) = check_out_tree(release, submodule, file_policy.as_deref()) {
+        if let Err(error) = check_out_tree(release, submodule, file_policy) {
             warn!("{error:?}");
         }
     }
@@ -118,16 +123,41 @@ fn check_out_tree(
     file_policy: Option<&str>,
 ) -> anyhow::Result<()> {
     check_out_submodule(release, submodule, file_policy)?;
+    let restored = release.join(submodule.path);
+    if !restored.join(".gitmodules").try_exists()? {
+        return Ok(());
+    }
+    let counterpart = match submodule.sources.first() {
+        Some(Source::WorkingCopy {
+            path,
+            verify_history,
+        }) if !verify_history || shares_history(path, submodule.commit, &restored) => {
+            Some(path.as_path())
+        }
+        _ => None,
+    };
     check_out_level(
-        &release.join(submodule.path),
-        submodule.counterpart.as_deref(),
+        &restored,
+        counterpart,
         submodule.released_url.as_deref(),
+        file_policy,
     )
 }
 
 // A replacement can retain old objects after fetch. Only a related HEAD
 // makes the current nested checkout relevant to the released history.
-fn shares_history(checkout: &Utf8Path, commit: &str) -> bool {
+fn shares_history(checkout: &Utf8Path, commit: &str, restored: &Utf8Path) -> bool {
+    if has_merge_base(checkout, commit) {
+        return true;
+    }
+    // A shallow checkout can lack the release commit. The full mirror
+    // we just restored can still connect the two tips.
+    let mut head = git(checkout);
+    head.args(["rev-parse", "--verify", "HEAD"]);
+    run(head, "git rev-parse HEAD").is_ok_and(|tip| has_merge_base(restored, tip.trim_end()))
+}
+
+fn has_merge_base(checkout: &Utf8Path, commit: &str) -> bool {
     git(checkout)
         .env("GIT_NO_LAZY_FETCH", "1")
         .args(["merge-base", commit, "HEAD"])
@@ -194,12 +224,11 @@ fn select_submodules<'a>(
                 })
                 .ok()
         };
-        let selected = |sources, counterpart, released_url| Selected {
+        let selected = |sources, released_url| Selected {
             name,
             path: &submodule.path,
             commit: &submodule.commit,
             sources,
-            counterpart,
             released_url,
         };
         let matched = matching_section(name, submodule, declared, current);
@@ -209,7 +238,6 @@ fn select_submodules<'a>(
             };
             optional.push(selected(
                 vec![Source::Url(released.clone())],
-                None,
                 Some(released),
             ));
             continue;
@@ -232,10 +260,10 @@ fn select_submodules<'a>(
         let mirror = configured
             .as_ref()
             .filter(|url| Some(*url) != released.as_ref().ok());
-        let counterpart = ((unchanged && mirror.is_none())
-            || shares_history(&checkout, &submodule.commit))
-        .then(|| checkout.clone());
-        let mut sources = vec![Source::WorkingCopy(checkout)];
+        let mut sources = vec![Source::WorkingCopy {
+            path: checkout,
+            verify_history: !unchanged || mirror.is_some(),
+        }];
         if let Some(url) = mirror {
             sources.push(Source::Url(url.clone()));
         }
@@ -249,7 +277,7 @@ fn select_submodules<'a>(
                 None
             }
         };
-        let selection = selected(sources, counterpart, parent_url);
+        let selection = selected(sources, parent_url);
         if unchanged {
             required.push(selection);
         } else {
@@ -279,7 +307,9 @@ fn check_out_submodule(
     let mut failures = Vec::new();
     for source in &submodule.sources {
         let (url, policy) = match source {
-            Source::WorkingCopy(dir) => (dir.as_str(), Some(file_policy.unwrap_or("always"))),
+            Source::WorkingCopy { path, .. } => {
+                (path.as_str(), Some(file_policy.unwrap_or("always")))
+            }
             Source::Url(url) => (url.as_str(), file_policy),
             Source::Unresolved(error) => {
                 failures.push(format!("from its URL: {error:#}"));
