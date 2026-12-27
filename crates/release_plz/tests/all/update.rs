@@ -2399,6 +2399,65 @@ fn git_only_update_reconstructs_submodules_moved_to_a_mirror() {
     assert_git_only_patch_release(&temp_dir, &repo);
 }
 
+/// After a URL change, only the configured mirror has the release commit.
+/// A depth-one checkout of the new tip cannot supply it to Cargo.
+#[test]
+fn git_only_update_uses_the_mirror_when_the_checkout_is_shallow() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
+    let released = dep.current_commit_hash().unwrap();
+    let repo = git_only_app(temp_dir.path(), "dep = { path = \"dep\" }");
+    add_submodule(&repo, dep.directory(), "dep");
+    // Cargo needs the member manifest even when listing files without dependencies.
+    let manifest = repo.directory().join("Cargo.toml");
+    let app = fs_err::read_to_string(&manifest).unwrap();
+    fs_err::write(
+        manifest,
+        format!("{app}\n[workspace]\nmembers = [\"dep\"]\n"),
+    )
+    .unwrap();
+    fs_err::write(
+        repo.directory().join("release-plz.toml"),
+        "[workspace]\ngit_only = true\npublish = false\nsemver_check = false\n\n[[package]]\nname = \"dep\"\nrelease = false\n",
+    ).unwrap();
+    generate_lockfile(repo.directory());
+    repo.add_all_and_commit("chore: add dep").unwrap();
+    repo.tag_lightweight("v0.1.0").unwrap();
+
+    fs_err::write(dep.directory().join("src/lib.rs"), "pub fn updated() {}").unwrap();
+    dep.add_all_and_commit("fix: update dep").unwrap();
+    let mirror = temp_dir.path().join("mirror");
+    fs_err::rename(dep.directory(), &mirror).unwrap();
+    // A plain local path would cause Git to ignore --depth.
+    let url = url::Url::from_directory_path(&mirror).unwrap();
+    repo.git(&["submodule", "deinit", "-f", "dep"]).unwrap();
+    fs_err::remove_dir_all(repo.directory().join(".git/modules/dep")).unwrap();
+    repo.git(&["submodule", "set-url", "dep", url.as_str()])
+        .unwrap();
+    repo.git(&[
+        ALLOW_FILE[0],
+        ALLOW_FILE[1],
+        "submodule",
+        "update",
+        "--init",
+        "--remote",
+        "--depth=1",
+        "--",
+        "dep",
+    ])
+    .unwrap();
+    let checkout = repo.directory().join("dep");
+    assert_eq!(
+        git_cmd::git_in_dir(&checkout, &["rev-parse", "--is-shallow-repository"]).unwrap(),
+        "true"
+    );
+    assert!(git_cmd::git_in_dir(&checkout, &["cat-file", "-e", &released]).is_err());
+    repo.add_all_and_commit("chore: switch to mirror").unwrap();
+    change_app(&repo);
+
+    assert_git_only_patch_release(&temp_dir, &repo);
+}
+
 /// A submodule whose `.gitmodules` section was renamed after the release is
 /// the same repository at the same URL: it is still checked out from the
 /// working copy once that URL no longer answers.

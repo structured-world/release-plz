@@ -224,41 +224,36 @@ fn select_submodules<'a>(
             // can be large or need credentials the run lacks.
             continue;
         };
-        if current.url.as_ref() == Some(released_url) {
-            // The working copy can lack the released commit, e.g. in a shallow
-            // checkout; its configured URL can then still have it, and when
-            // that overrides the recorded one, the recorded one can.
-            let released = released();
-            let overridden = configured
-                .as_ref()
-                .filter(|url| Some(*url) != released.as_ref().ok());
-            let mut sources = vec![Source::WorkingCopy(checkout.clone())];
-            if let Some(url) = overridden {
+        // A shallow checkout can lack the release commit even when the
+        // configured mirror has it. A changed URL affects whether failure
+        // is fatal, not the order in which we try the sources.
+        let unchanged = current.url.as_ref() == Some(released_url);
+        let released = released();
+        let mirror = configured
+            .as_ref()
+            .filter(|url| Some(*url) != released.as_ref().ok());
+        let counterpart = ((unchanged && mirror.is_none())
+            || shares_history(&checkout, &submodule.commit))
+        .then(|| checkout.clone());
+        let mut sources = vec![Source::WorkingCopy(checkout)];
+        if let Some(url) = mirror {
+            sources.push(Source::Url(url.clone()));
+        }
+        let parent_url = match released {
+            Ok(url) => {
                 sources.push(Source::Url(url.clone()));
+                Some(url)
             }
-            let counterpart = overridden.is_none() || shares_history(&checkout, &submodule.commit);
-            let parent_url = match released {
-                Ok(url) => {
-                    sources.push(Source::Url(url.clone()));
-                    Some(url)
-                }
-                Err(error) => {
-                    sources.push(Source::Unresolved(error));
-                    None
-                }
-            };
-            required.push(selected(
-                sources,
-                counterpart.then_some(checkout),
-                parent_url,
-            ));
+            Err(error) => {
+                sources.push(Source::Unresolved(error));
+                None
+            }
+        };
+        let selection = selected(sources, counterpart, parent_url);
+        if unchanged {
+            required.push(selection);
         } else {
-            let released = optional_url();
-            let counterpart =
-                shares_history(&checkout, &submodule.commit).then(|| checkout.clone());
-            let mut sources = vec![Source::WorkingCopy(checkout)];
-            sources.extend(released.iter().cloned().map(Source::Url));
-            optional.push(selected(sources, counterpart, released));
+            optional.push(selection);
         }
     }
 
