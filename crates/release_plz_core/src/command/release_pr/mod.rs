@@ -157,11 +157,13 @@ pub async fn release_pr(input: &ReleasePrRequest) -> anyhow::Result<Option<Relea
     // NOTE: I was planning on using worktrees here too, but a bunch of the tests started failing
     // so I went back to using full copies.
     let local_manifest = tmp_project_manifest_dir.join(CARGO_TOML);
-    let new_update_request = input
+    let mut new_update_request = input
         .update_request
         .clone()
         .set_local_manifest(&local_manifest)
         .context("can't find temporary project")?;
+    // Git's includeIf.gitdir and relative mirrors depend on the original location.
+    new_update_request.submodule_source_root = Some(original_project_root);
     let (packages_to_update, _temp_repository) = update(&new_update_request)
         .await
         .context("failed to update packages")?;

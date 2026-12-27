@@ -63,7 +63,8 @@ struct Selected<'a> {
 /// working copy declares but leaves uninitialized stay so. Nested submodules
 /// follow the same rules against the working copy's checkout of the same
 /// repository. A mirror preserves that choice when the checked-out branch
-/// shares history with the release. No git configuration is written.
+/// shares history with the release. With incomplete history, respect opt-outs
+/// without using unverified nested sources. No git configuration is written.
 pub(crate) fn check_out(release: &Utf8Path, working_copy: &Utf8Path) -> anyhow::Result<()> {
     if !release.join(".gitmodules").try_exists()? {
         return Ok(());
@@ -72,7 +73,7 @@ pub(crate) fn check_out(release: &Utf8Path, working_copy: &Utf8Path) -> anyhow::
     // invoking checkout last and keep its rules for every nested clone.
     let mut policy = transport_policy(release)?;
     policy.extend(transport_policy(working_copy)?);
-    check_out_level(release, Some(working_copy), None, &policy)
+    check_out_level(release, Counterpart::Related(working_copy), None, &policy)
 }
 
 type TransportPolicy = BTreeMap<String, String>;
@@ -92,11 +93,18 @@ fn transport_policy(repo: &Utf8Path) -> anyhow::Result<TransportPolicy> {
     Ok(policy)
 }
 
+#[derive(Clone, Copy)]
+enum Counterpart<'a> {
+    Related(&'a Utf8Path),
+    OptOutsOnly(&'a Utf8Path),
+    Absent,
+}
+
 /// The working copy determines which submodules are initialized. The release
 /// determines where its relative URLs point.
 fn check_out_level(
     release: &Utf8Path,
-    working_copy: Option<&Utf8Path>,
+    working_copy: Counterpart<'_>,
     released_url: Option<&str>,
     policy: &TransportPolicy,
 ) -> anyhow::Result<()> {
@@ -105,12 +113,16 @@ fn check_out_level(
         return Ok(());
     }
     let current = match working_copy {
-        Some(dir) => declared_with_config(dir)?,
-        None => BTreeMap::new(),
+        Counterpart::Related(dir) => declared_with_config(dir)?,
+        Counterpart::OptOutsOnly(dir) => self::declared(dir)?
+            .into_iter()
+            .map(|(name, module)| (name, (module, None)))
+            .collect(),
+        Counterpart::Absent => BTreeMap::new(),
     };
     let remote;
     let base = match (released_url, working_copy) {
-        (None, Some(dir)) => {
+        (None, Counterpart::Related(dir)) => {
             remote = anchored(dir, remote_url(dir)?);
             Some(remote.as_str())
         }
@@ -144,10 +156,18 @@ fn check_out_tree(
         Some(Source::WorkingCopy {
             path,
             verify_history,
-        }) if !verify_history || shares_history(path, submodule.commit, &restored) => {
-            Some(path.as_path())
+        }) => {
+            if !verify_history || shares_history(path, submodule.commit, &restored) {
+                Counterpart::Related(path)
+            } else if is_shallow(path)? || is_shallow(&restored)? {
+                // A stale mirror and a depth-limited checkout can each lack the
+                // other's tip. Neither proves replacement or a common source.
+                Counterpart::OptOutsOnly(path)
+            } else {
+                Counterpart::Absent
+            }
         }
-        _ => None,
+        _ => Counterpart::Absent,
     };
     check_out_level(
         &restored,
@@ -155,6 +175,14 @@ fn check_out_tree(
         submodule.released_url.as_deref(),
         policy,
     )
+}
+
+fn is_shallow(repo: &Utf8Path) -> anyhow::Result<bool> {
+    let mut command = git(repo);
+    command.args(["rev-parse", "--is-shallow-repository"]);
+    Ok(run(command, "checking shallow history")?
+        .trim_end()
+        .parse()?)
 }
 
 // A replacement can retain old objects after fetch. Only a related HEAD
@@ -250,7 +278,7 @@ fn unique_sections<'a, K: Ord>(
 fn select_submodules<'a>(
     declared: &'a BTreeMap<String, Declared>,
     current: &BTreeMap<String, (Declared, Option<String>)>,
-    working_copy: Option<&Utf8Path>,
+    working_copy: Counterpart<'_>,
     base: Option<&str>,
 ) -> (Vec<Selected<'a>>, Vec<Selected<'a>>) {
     let mut required = Vec::new();
@@ -294,7 +322,13 @@ fn select_submodules<'a>(
         let matched = section_names
             .get(name.as_str())
             .and_then(|&name| current.get(name));
-        let Some((current, configured)) = matched else {
+        if let (Counterpart::OptOutsOnly(dir), Some((module, _))) = (working_copy, matched)
+            && !dir.join(&module.path).join(".git").exists()
+        {
+            continue;
+        }
+        let (Counterpart::Related(dir), Some((current, configured))) = (working_copy, matched)
+        else {
             let Some(released) = optional_url() else {
                 continue;
             };
@@ -304,10 +338,8 @@ fn select_submodules<'a>(
             ));
             continue;
         };
-        let Some(checkout) = working_copy
-            .map(|dir| dir.join(&current.path))
-            .filter(|dir| dir.join(".git").exists())
-        else {
+        let checkout = dir.join(&current.path);
+        if !checkout.join(".git").exists() {
             // Declared and left uninitialized: the user's choice of what is
             // fetched, as `git submodule update` without `--init` leaves it.
             // Fetching it anyway would cost every comparison a download that
@@ -319,7 +351,7 @@ fn select_submodules<'a>(
                 );
             }
             continue;
-        };
+        }
         // A shallow checkout can lack the release commit even when the
         // configured mirror has it. A changed URL affects whether failure
         // is fatal, not the order in which we try the sources.

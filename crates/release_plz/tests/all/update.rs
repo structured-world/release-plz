@@ -2005,6 +2005,65 @@ fn git_only_update_withholds_rewritten_checkout_paths() {
 /// denial when Git restores a nested submodule removed after the release.
 #[test]
 fn git_only_update_keeps_nested_transport_policy_with_git_config() {
+    let (temp_dir, repo, global) = removed_nested_submodule();
+    repo.git(&["config", "protocol.test-mirror.allow", "never"])
+        .unwrap();
+    let selector = temp_dir.path().join("empty.config");
+    fs_err::write(&selector, "").unwrap();
+    let result = git_only_update_cmd(&temp_dir, &repo)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_CONFIG", &selector)
+        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
+        .assert()
+        .success();
+    assert_transport_denied(&result);
+}
+
+/// The release-pr copy has a different Git directory. A rule conditional
+/// on the invoking checkout must still govern the historical nested fetch.
+#[test]
+fn git_only_release_pr_preserves_gitdir_transport_policy() {
+    let (temp_dir, repo, global) = removed_nested_submodule();
+    fs_err::write(
+        repo.directory().join(".git/policy.inc"),
+        "[protocol \"test-mirror\"]\nallow = never\n",
+    )
+    .unwrap();
+    repo.git(&[
+        "config",
+        "includeIf.gitdir/i:**/invoking/project/.git.path",
+        "./policy.inc",
+    ])
+    .unwrap();
+    assert_eq!(
+        repo.git(&["config", "--get", "protocol.test-mirror.allow"])
+            .unwrap(),
+        "never"
+    );
+    // Analyze the release without publishing a PR.
+    fs_err::write(repo.directory().join("release-plz.toml"),
+        "[workspace]\ngit_only = true\npublish = false\nsemver_check = false\nrelease_commits = \"^feat\"\n").unwrap();
+    repo.add_all_and_commit("chore: release only features")
+        .unwrap();
+    let result = release_plz_cmd(&temp_dir.path().join("target"))
+        .current_dir(repo.directory())
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
+        .args([
+            "release-pr",
+            "--forge",
+            "gitea",
+            "--repo-url",
+            "http://127.0.0.1:0/group/repo",
+            "--git-token",
+            "fixture",
+        ])
+        .assert()
+        .success();
+    assert_transport_denied(&result);
+}
+
+fn removed_nested_submodule() -> (Utf8TempDir, Repo, Utf8PathBuf) {
     let temp_dir = Utf8TempDir::new().unwrap();
     let inner = crate_repo(&temp_dir.path().join("inner"), "inner", "");
     let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
@@ -2018,26 +2077,24 @@ fn git_only_update_keeps_nested_transport_policy_with_git_config() {
     ])
     .unwrap();
     dep.add_all_and_commit("add inner").unwrap();
-    let repo = git_only_app(temp_dir.path(), "");
+    let repo = git_only_app(&temp_dir.path().join("invoking"), "");
     add_submodule(&repo, dep.directory(), "dep");
     release_then_fix(&repo);
     repo.git(&["rm", "dep"]).unwrap();
     repo.add_all_and_commit("fix: remove dep").unwrap();
-    repo.git(&["config", "protocol.test-mirror.allow", "never"])
-        .unwrap();
 
     // Unknown transports are already restricted in submodules by default.
     // The local denial must override an explicit global permission.
     let global = temp_dir.path().join("global.config");
-    fs_err::write(&global, "[protocol \"test-mirror\"]\nallow = always\n").unwrap();
-    let selector = temp_dir.path().join("empty.config");
-    fs_err::write(&selector, "").unwrap();
-    let result = git_only_update_cmd(&temp_dir, &repo)
-        .env("GIT_CONFIG_GLOBAL", &global)
-        .env("GIT_CONFIG", &selector)
-        .env("RELEASE_PLZ_LOG", "release_plz_core=warn")
-        .assert()
-        .success();
+    fs_err::write(
+        &global,
+        "[protocol \"file\"]\nallow = always\n[protocol \"test-mirror\"]\nallow = always\n",
+    )
+    .unwrap();
+    (temp_dir, repo, global)
+}
+
+fn assert_transport_denied(result: &assert_cmd::assert::Assert) {
     let logs = String::from_utf8_lossy(&result.get_output().stderr);
     assert!(
         logs.contains("transport 'test-mirror' not allowed"),
@@ -2453,13 +2510,38 @@ fn git_only_update_reconstructs_submodules_moved_to_a_mirror() {
 /// A depth-one checkout of the new tip cannot supply it to Cargo.
 #[test]
 fn git_only_update_uses_the_mirror_when_the_checkout_is_shallow() {
+    check_shallow_parent(Mirror::Current);
+}
+
+/// A mirror missing the new tip cannot prove ancestry. The caller still
+/// opted out of the nested checkout, so no child transfer should run.
+#[test]
+fn git_only_update_preserves_opt_out_with_a_stale_mirror() {
+    check_shallow_parent(Mirror::Stale);
+}
+
+#[derive(Clone, Copy)]
+enum Mirror {
+    Current,
+    Stale,
+}
+
+fn check_shallow_parent(mirror_state: Mirror) {
     let temp_dir = Utf8TempDir::new().unwrap();
     let dep = crate_repo(&temp_dir.path().join("dep"), "dep", "");
-    // The full mirror must restore the parent without fetching an opted-out child.
+    // Both mirrors can restore the parent at the release commit.
     let inner = crate_repo(&temp_dir.path().join("inner"), "inner", "");
     add_submodule(&dep, inner.directory(), "inner");
     dep.add_all_and_commit("add optional inner").unwrap();
     let released = dep.current_commit_hash().unwrap();
+    let stale = temp_dir.path().join("stale");
+    if matches!(mirror_state, Mirror::Stale) {
+        git_cmd::git_in_dir(
+            temp_dir.path(),
+            &["clone", "--bare", dep.directory().as_str(), stale.as_str()],
+        )
+        .unwrap();
+    }
     let repo = git_only_app(temp_dir.path(), "dep = { path = \"dep\" }");
     add_submodule(&repo, dep.directory(), "dep");
     // Cargo needs the member manifest even when listing files without dependencies.
@@ -2506,6 +2588,12 @@ fn git_only_update_uses_the_mirror_when_the_checkout_is_shallow() {
         "true"
     );
     assert!(git_cmd::git_in_dir(&checkout, &["cat-file", "-e", &released]).is_err());
+    if matches!(mirror_state, Mirror::Stale) {
+        let tip = git_cmd::git_in_dir(&checkout, &["rev-parse", "HEAD"]).unwrap();
+        assert!(git_cmd::git_in_dir(&stale, &["cat-file", "-e", &tip]).is_err());
+        repo.git(&["config", "submodule.dep.url", stale.as_str()])
+            .unwrap();
+    }
     repo.add_all_and_commit("chore: switch to mirror").unwrap();
     change_app(&repo);
 

@@ -171,7 +171,7 @@ fn nested_local_checkout_respects_inherited_denial() {
     let (release, current, _) = checkout_pair(&dir, "inner", "file:///missing/inner");
     let error = super::check_out_level(
         release.directory(),
-        Some(current.directory()),
+        super::Counterpart::Related(current.directory()),
         Some("https://example.com/parent"),
         &super::TransportPolicy::from([("protocol.file.allow".into(), "never".into())]),
     )
