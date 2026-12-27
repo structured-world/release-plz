@@ -1976,7 +1976,11 @@ fn git_only_update_withholds_rewritten_checkout_paths() {
     add_submodule(&repo, dep.directory(), "dep");
     release_then_fix(&repo);
     fs_err::remove_dir_all(dep.directory()).unwrap();
-    let checked_out = repo.directory().join("dep").canonicalize().unwrap();
+    // insteadOf matches a literal prefix. Windows canonicalization can add a
+    // verbatim prefix and expand short names that Git keeps in the worktree root.
+    let checked_out = release_plz_core::root_repo_path_from_manifest_dir(repo.directory())
+        .unwrap()
+        .join("dep");
     let result = release_plz_cmd(&temp_dir.path().join("target"))
         .current_dir(repo.directory())
         .env("GIT_CONFIG_COUNT", "2")
@@ -1992,6 +1996,8 @@ fn git_only_update_withholds_rewritten_checkout_paths() {
         .failure();
     let logs = String::from_utf8_lossy(&result.get_output().stderr);
     assert!(logs.contains("cannot check out submodule dep"), "{logs}");
+    assert!(logs.contains("from the working copy"), "{logs}");
+    assert!(logs.contains("<submodule URL>"), "{logs}");
     assert!(!logs.contains("PATHSECRET"), "{logs}");
 }
 
