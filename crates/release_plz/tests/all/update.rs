@@ -3191,6 +3191,75 @@ fn git_only_update_with_all_submodules_reconstructs_uninitialized_ones() {
     assert_git_only_patch_release_of(&temp_dir, &repo, "app/Cargo.toml");
 }
 
+/// The release needs a nested dependency reachable only through a rewrite
+/// scoped to the invoking checkout. Its detached worktree has a different gitdir.
+#[test]
+fn git_only_update_all_uses_the_invoking_checkouts_nested_mirror() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let inner = crate_repo(&temp_dir.path().join("mirror"), "dep", "");
+    let parent = crate_repo(&temp_dir.path().join("parent"), "parent", "");
+    add_submodule(&parent, inner.directory(), "inner");
+    let recorded = url::Url::from_directory_path(temp_dir.path().join("missing")).unwrap();
+    parent
+        .git(&["submodule", "set-url", "inner", recorded.as_str()])
+        .unwrap();
+    parent.add_all_and_commit("add inner").unwrap();
+
+    let dir = released_with_member_b(temp_dir.path(), "../vendor/parent/inner");
+    fs_err::write(
+        dir.join("release-plz.toml"),
+        "[workspace]\ngit_only = true\npublish = false\nsemver_check = false\n\
+         git_only_submodules = \"all\"\n",
+    )
+    .unwrap();
+    let repo = Repo::init(&dir);
+    add_submodule(&repo, parent.directory(), "vendor/parent");
+    let checkout = dir.join("vendor/parent");
+    git_cmd::git_in_dir(
+        &checkout,
+        &["clone", "-q", inner.directory().as_str(), "inner"],
+    )
+    .unwrap();
+    generate_lockfile(&dir);
+    repo.add_all_and_commit("chore: add parent").unwrap();
+    repo.tag_lightweight("app-v0.1.0").unwrap();
+    repo.tag_lightweight("b-v0.1.0").unwrap();
+    drop_dependencies_of_b(&dir);
+    fs_err::remove_dir_all(checkout.join("inner")).unwrap();
+    fs_err::create_dir(checkout.join("inner")).unwrap();
+    fs_err::write(dir.join("app/src/lib.rs"), "// Fixed\n").unwrap();
+    repo.add_all_and_commit("fix: update app").unwrap();
+
+    let rules = temp_dir.path().join("mirror.config");
+    let mirror = url::Url::from_directory_path(inner.directory()).unwrap();
+    fs_err::write(
+        &rules,
+        format!(
+            "[url \"{mirror}\"]\ninsteadOf = {recorded}\ninsteadOf = file:///another-source/\n"
+        ),
+    )
+    .unwrap();
+    repo.git(&[
+        "config",
+        "includeIf.gitdir:**/project/.git.path",
+        rules.as_str(),
+    ])
+    .unwrap();
+    assert_eq!(
+        repo.git(&["ls-remote", "--get-url", recorded.as_str()])
+            .unwrap(),
+        mirror.as_str()
+    );
+    let result = git_only_update_cmd(&temp_dir, &repo)
+        .env("RELEASE_PLZ_LOG", "release_plz_core=debug")
+        .assert()
+        .success();
+    let logs = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(logs.contains("checking out submodule inner"), "{logs}");
+    assert!(!logs.contains("cannot check out submodule inner"), "{logs}");
+    assert_patch_version(&repo, "app/Cargo.toml");
+}
+
 /// Only `all` tries an uninitialized child of an initialized submodule.
 /// With `none`, even the parent must be left alone.
 #[test]
@@ -3231,6 +3300,10 @@ fn git_only_update_applies_submodule_strategy_at_every_level() {
         assert_eq!(
             logs.contains("checking out submodule inner"),
             child,
+            "{strategy}: {logs}"
+        );
+        assert!(
+            !logs.contains("cannot check out submodule inner"),
             "{strategy}: {logs}"
         );
         assert_patch_version(&repo, "Cargo.toml");

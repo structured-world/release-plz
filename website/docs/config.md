@@ -521,6 +521,8 @@ submodules are checked out there, at the commits the release records:
 
 For initialized submodules, release-plz tries the local checkout first, then
 the configured mirror and the recorded URL. Git's transport policy still applies.
+Matching `url.<base>.insteadOf` rules from the invoking checkout also apply to
+nested fetches, even if a conditional include does not match the temporary worktree.
 If a required dependency is missing, Cargo can fail to load the released workspace.
 
 Example:

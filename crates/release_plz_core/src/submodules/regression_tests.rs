@@ -120,6 +120,33 @@ fn branch_conditional_denial_survives_a_detached_release() {
 }
 
 #[test]
+fn invoking_checkout_rewrite_is_withheld_on_failure() {
+    // The mirror is configured only at the source. Its private path must
+    // stay out of errors from the temporary worktree.
+    let dir = Utf8TempDir::new().unwrap();
+    let recorded = "file:///missing/recorded";
+    let (release, current, dep) = checkout_pair(&dir, "dep", recorded);
+    release.git(&["commit", "-m", "release only"]).unwrap();
+    let target = release.current_commit_hash().unwrap();
+    assert!(dep.git(&["cat-file", "-e", &target]).is_err());
+    record_link(&release, "dep", recorded, &target);
+    current
+        .git(&["config", "protocol.file.allow", "always"])
+        .unwrap();
+    current
+        .git(&[
+            "config",
+            "url.file:///missing/PATHSECRET.insteadOf",
+            recorded,
+        ])
+        .unwrap();
+    let err = check_out(release.directory(), current.directory()).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("<submodule URL>"), "{message}");
+    assert!(!message.contains("PATHSECRET"), "{message}");
+}
+
+#[test]
 fn nested_fetch_inherits_root_transport_restrictions() {
     // File access is explicitly allowed, but a missing child commit must
     // not cause a network retry over a forbidden transport.
@@ -178,7 +205,10 @@ fn nested_local_checkout_respects_inherited_denial() {
         release.directory(),
         super::Counterpart::Related(current.directory()),
         Some("https://example.com/parent"),
-        &super::TransportPolicy::from([("protocol.file.allow".into(), "never".into())]),
+        &super::TransportPolicy {
+            protocols: [("protocol.file.allow".into(), "never".into())].into(),
+            rewrites: Vec::new(),
+        },
         SubmoduleCheckout::Initialized,
     )
     .unwrap_err();

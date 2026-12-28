@@ -87,8 +87,7 @@ pub(crate) fn check_out(
     }
     // A detached worktree no longer matches includeIf.onbranch. Read the
     // invoking checkout last and keep its rules for every nested clone.
-    let mut policy = transport_policy(release)?;
-    policy.extend(transport_policy(working_copy)?);
+    let policy = transport_policy(release, working_copy)?;
     check_out_level(
         release,
         Counterpart::Related(working_copy),
@@ -98,18 +97,39 @@ pub(crate) fn check_out(
     )
 }
 
-type TransportPolicy = BTreeMap<String, String>;
+#[derive(Default)]
+struct TransportPolicy {
+    protocols: BTreeMap<String, String>,
+    // One mirror can have multiple insteadOf prefixes. Git selects the longest.
+    rewrites: Vec<(String, String)>,
+}
 
-fn transport_policy(repo: &Utf8Path) -> anyhow::Result<TransportPolicy> {
-    let mut command = git(repo);
-    command.args(["config", "-z", "--get-regexp", r"^protocol(\..+)?\.allow$"]);
-    let mut policy = TransportPolicy::new();
-    if let Some(entries) = run_optional(command, "reading Git transport policy")? {
+fn transport_policy(
+    release: &Utf8Path,
+    working_copy: &Utf8Path,
+) -> anyhow::Result<TransportPolicy> {
+    let mut policy = TransportPolicy::default();
+    for (repo, pattern) in [
+        (release, r"^protocol(\..+)?\.allow$"),
+        (
+            working_copy,
+            r"^(protocol(\..+)?\.allow|url\..+\.insteadof)$",
+        ),
+    ] {
+        let mut command = git(repo);
+        command.args(["config", "-z", "--get-regexp", pattern]);
+        let Some(entries) = run_optional(command, "reading Git transport policy")? else {
+            continue;
+        };
         for entry in entries.split_terminator('\0') {
             let (key, value) = entry
                 .split_once('\n')
                 .context("missing Git transport policy value")?;
-            policy.insert(key.to_owned(), value.to_owned());
+            if key.starts_with("url.") {
+                policy.rewrites.push((key.to_owned(), value.to_owned()));
+            } else {
+                policy.protocols.insert(key.to_owned(), value.to_owned());
+            }
         }
     }
     Ok(policy)
@@ -482,12 +502,19 @@ fn update(
     let mut config = vec![(active_key.as_str(), "true"), (url_key.as_str(), url)];
     config.extend(
         policy
+            .protocols
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
     );
+    // Forward only matching rules. Unrelated mirror URLs can contain credentials.
+    for (key, prefix) in &policy.rewrites {
+        if url.starts_with(prefix) {
+            config.push((key, prefix));
+        }
+    }
     if local_checkout
-        && !policy.contains_key("protocol.file.allow")
-        && !policy.contains_key("protocol.allow")
+        && !policy.protocols.contains_key("protocol.file.allow")
+        && !policy.protocols.contains_key("protocol.allow")
     {
         config.push(("protocol.file.allow", "always"));
     }
@@ -505,7 +532,7 @@ fn update(
     // and git reports it as an `insteadOf` rule rewrote it.
     let withheld = || {
         std::iter::once(url.to_owned())
-            .chain(rewritten(repo, url).filter(|rewritten| rewritten != url))
+            .chain(rewritten(repo, url, &config).filter(|rewritten| rewritten != url))
             .collect()
     };
     run_with(
@@ -535,8 +562,13 @@ fn update(
 }
 
 /// `url` as git's `url.<base>.insteadOf` rules rewrite it, when git can tell.
-fn rewritten(repo: &Utf8Path, url: &str) -> Option<String> {
+fn rewritten(repo: &Utf8Path, url: &str, config: &[(&str, &str)]) -> Option<String> {
     let mut command = git(repo);
+    // Resolve with exactly the same rules as the failed checkout.
+    if let Err(error) = add_config(&mut command, config) {
+        debug!("{error:#}");
+        return None;
+    }
     command.args(["ls-remote", "--get-url", "--", url]);
     match run(command, "git ls-remote --get-url") {
         Ok(rewritten) => Some(rewritten.trim_end_matches('\n').to_owned()),
