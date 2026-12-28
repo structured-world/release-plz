@@ -1,6 +1,11 @@
-use super::{check_out, declared_with_config, redact};
+use super::{SubmoduleCheckout, declared_with_config, redact};
 use crate::fs_utils::Utf8TempDir;
+use cargo_metadata::camino::Utf8Path;
 use git_cmd::Repo;
+
+fn check_out(release: &Utf8Path, current: &Utf8Path) -> anyhow::Result<()> {
+    super::check_out(release, current, SubmoduleCheckout::default())
+}
 
 fn record_link(repo: &Repo, name: &str, url: &str, commit: &str) {
     fs_err::write(
@@ -115,6 +120,33 @@ fn branch_conditional_denial_survives_a_detached_release() {
 }
 
 #[test]
+fn invoking_checkout_rewrite_is_withheld_on_failure() {
+    // The mirror is configured only at the source. Its private path must
+    // stay out of errors from the temporary worktree.
+    let dir = Utf8TempDir::new().unwrap();
+    let recorded = "file:///missing/recorded";
+    let (release, current, dep) = checkout_pair(&dir, "dep", recorded);
+    release.git(&["commit", "-m", "release only"]).unwrap();
+    let target = release.current_commit_hash().unwrap();
+    assert!(dep.git(&["cat-file", "-e", &target]).is_err());
+    record_link(&release, "dep", recorded, &target);
+    current
+        .git(&["config", "protocol.file.allow", "always"])
+        .unwrap();
+    current
+        .git(&[
+            "config",
+            "url.file:///missing/PATHSECRET.insteadOf",
+            recorded,
+        ])
+        .unwrap();
+    let err = check_out(release.directory(), current.directory()).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("<submodule URL>"), "{message}");
+    assert!(!message.contains("PATHSECRET"), "{message}");
+}
+
+#[test]
 fn nested_fetch_inherits_root_transport_restrictions() {
     // File access is explicitly allowed, but a missing child commit must
     // not cause a network retry over a forbidden transport.
@@ -173,7 +205,11 @@ fn nested_local_checkout_respects_inherited_denial() {
         release.directory(),
         super::Counterpart::Related(current.directory()),
         Some("https://example.com/parent"),
-        &super::TransportPolicy::from([("protocol.file.allow".into(), "never".into())]),
+        &super::TransportPolicy {
+            protocols: [("protocol.file.allow".into(), "never".into())].into(),
+            rewrites: Vec::new(),
+        },
+        SubmoduleCheckout::Initialized,
     )
     .unwrap_err();
     assert!(
@@ -261,15 +297,25 @@ fn a_mirror_does_not_redirect_a_removed_nested_module() {
 #[test]
 fn a_failed_optional_parent_preserves_the_required_childs_repository() {
     // The paths are siblings, but the section names overlap under Git's modules directory.
+    assert_required_repository_survives("group/child", "group");
+}
+
+#[test]
+fn an_optional_child_cannot_remove_the_required_parents_objects() {
+    // The failed clone targets the object store of a successful checkout.
+    assert_required_repository_survives("needed", "needed/objects");
+}
+
+fn assert_required_repository_survives(required: &str, optional: &str) {
     let dir = Utf8TempDir::new().unwrap();
-    let (release, current, dep) = checkout_pair(&dir, "group/child", "file:///missing/dep");
+    let (release, current, dep) = checkout_pair(&dir, required, "file:///missing/dep");
     let commit = dep.current_commit_hash().unwrap();
     release
         .git(&[
             "config",
             "-f",
             ".gitmodules",
-            "submodule.group.path",
+            &format!("submodule.{optional}.path"),
             "other",
         ])
         .unwrap();
@@ -279,7 +325,7 @@ fn a_failed_optional_parent_preserves_the_required_childs_repository() {
             "config",
             "-f",
             ".gitmodules",
-            "submodule.group.url",
+            &format!("submodule.{optional}.url"),
             missing.as_str(),
         ])
         .unwrap();
@@ -297,7 +343,11 @@ fn a_failed_optional_parent_preserves_the_required_childs_repository() {
 
     check_out(release.directory(), current.directory()).unwrap();
     assert_eq!(
-        git_cmd::git_in_dir(&dir.path().join("dep"), &["rev-parse", "HEAD"]).unwrap(),
+        git_cmd::git_in_dir(
+            &dir.path().join("dep"),
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )
+        .unwrap(),
         commit
     );
 }

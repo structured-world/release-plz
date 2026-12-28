@@ -96,6 +96,8 @@ the following sections:
   - [`git_tag_name`](#the-git_tag_name-field) — Customize git tag pattern.
   - [`git_release_generate_notes`](#the-git_release_generate_notes-field) — Generate release notes server-side.
   - [`git_only`](#the-git_only-field) — Use git tags instead of cargo registry.
+  - [`git_only_submodules`](#the-git_only_submodules-field) controls which submodules
+    are checked out in git-only mode.
   - [`pr_branch_prefix`](#the-pr_branch_prefix-field) — Release PR branch prefix.
   - [`pr_draft`](#the-pr_draft-field) — Open the release Pull Request as a draft.
   - [`pr_name`](#the-pr_name-field) — Customize the name of the release Pull Request.
@@ -502,6 +504,37 @@ git_only = true
 ```
 
 This field can be overridden in the [`[package]`](#the-package-section) section.
+
+#### The `git_only_submodules` field
+
+In git-only mode, release-plz compares each package with its release by checking
+out the release commit in a temporary worktree. This field chooses which
+submodules are checked out there, at the commits the release records:
+
+- `"initialized"` (default) restores initialized submodules at every level.
+  If a submodule was removed or its URL changed, release-plz still tries to
+  restore it and warns if the attempt fails.
+- `"all"` also tries to fetch uninitialized submodules from their recorded URLs,
+  including nested ones. Use this when an older release needs a submodule
+  that the current checkout leaves uninitialized. Failed extra fetches warn.
+- `"none"` skips all submodule checkouts and leaves their directories empty.
+
+For initialized submodules, release-plz tries the local checkout first, then
+the configured mirror and the recorded URL. Git's transport policy still applies.
+Matching `url.<base>.insteadOf` rules from the invoking checkout also apply to
+nested fetches, even if a conditional include does not match the temporary worktree.
+If a required dependency is missing, Cargo can fail to load the released workspace.
+
+Example:
+
+```toml
+[workspace]
+git_only = true
+git_only_submodules = "all"
+```
+
+This field can only be set in the `[workspace]` section: packages released at the
+same commit share one reconstruction.
 
 #### The `pr_name` field
 
