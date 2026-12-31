@@ -2341,6 +2341,22 @@ fn moving_a_submodule_releases_the_package_only_when_a_linked_file_changes() {
     assert_released_app_schema_only(&repo);
 }
 
+/// Git leaves a submodule configured to be ignored out of the files a commit
+/// changed. Its moves are still those of the package.
+#[cfg(unix)]
+#[test]
+fn moving_an_ignored_submodule_releases_the_package() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+    repo.git(&["config", "submodule.schemas.ignore", "all"])
+        .unwrap();
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert_released_app_schema_only(&repo);
+}
+
 /// A shallow submodule lacks the commits it moved from: they are fetched to
 /// tell which files a move changed.
 #[cfg(unix)]

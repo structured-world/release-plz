@@ -44,6 +44,9 @@ impl<'a> LinkedSubmodules<'a> {
         let submodules: Vec<_> = submodule_paths(repository)?
             .into_iter()
             // The files of a package inside a submodule are not links into it.
+            // A package whose manifest links into one is there too: its path is
+            // that of the resolved manifest. So no linked file is a manifest,
+            // which Cargo rewrites when it publishes.
             .filter(|path| !package.starts_with(linked.directory.join(path)))
             .collect();
         if submodules.is_empty() {
