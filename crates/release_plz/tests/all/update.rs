@@ -2413,6 +2413,75 @@ fn update_fails_when_a_linked_submodule_stays_at_another_commit() {
     );
 }
 
+/// A packaged link can lead through another link in the submodule, to a file or
+/// to a directory. Pointing that one elsewhere changes the package.
+#[cfg(unix)]
+#[test]
+fn moving_a_submodule_releases_the_package_when_a_link_in_it_changes() {
+    for (link, old, new) in [
+        ("../schemas/current", "v1/app.txt", "v2/app.txt"),
+        ("../schemas/current/app.txt", "v1", "v2"),
+    ] {
+        let temp_dir = Utf8TempDir::new().unwrap();
+        let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+        for (version, content) in [("v1", "one\n"), ("v2", "two\n")] {
+            let directory = schemas.directory().join(version);
+            fs_err::create_dir(&directory).unwrap();
+            fs_err::write(directory.join("app.txt"), content).unwrap();
+        }
+        let current = schemas.directory().join("current");
+        std::os::unix::fs::symlink(old, &current).unwrap();
+        move_schemas(&schemas, &repo, "unrelated.txt", "chore: add versions");
+        let packaged = repo.directory().join("app/schema.txt");
+        fs_err::remove_file(&packaged).unwrap();
+        std::os::unix::fs::symlink(link, &packaged).unwrap();
+        repo.add_all_and_commit("chore: link the current schema")
+            .unwrap();
+        repo.git(&["tag", "-f", "v0.1.0"]).unwrap();
+
+        fs_err::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(new, &current).unwrap();
+        move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+        move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+
+        git_only_update_cmd(&temp_dir, &repo).assert().success();
+        assert_released_app_schema_only(&repo);
+    }
+}
+
+/// Before a linked submodule was added, its path can have been an ordinary
+/// directory: those commits record no commit to check out there.
+#[cfg(unix)]
+#[test]
+fn update_compares_commits_from_before_a_directory_became_a_linked_submodule() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let schemas = crate_repo(&temp_dir.path().join("schemas"), "schemas", "");
+    fs_err::write(schemas.directory().join("app.txt"), "one\n").unwrap();
+    schemas.add_all_and_commit("add app schema").unwrap();
+    let repo = git_only_app(temp_dir.path(), "");
+    let directory = repo.directory().join("schemas");
+    fs_err::create_dir(&directory).unwrap();
+    fs_err::write(directory.join("old.txt"), "old\n").unwrap();
+    repo.add_all_and_commit("chore: add schemas").unwrap();
+    repo.tag_lightweight("v0.1.0").unwrap();
+    fs_err::write(repo.directory().join("src/lib.rs"), "pub fn new() {}\n").unwrap();
+    repo.add_all_and_commit("fix: change the code").unwrap();
+    repo.git(&["rm", "-r", "-q", "schemas"]).unwrap();
+    add_submodule(&repo, schemas.directory(), "schemas");
+    fs_err::create_dir(repo.directory().join("linked")).unwrap();
+    std::os::unix::fs::symlink(
+        "../schemas/app.txt",
+        repo.directory().join("linked/schema.txt"),
+    )
+    .unwrap();
+    repo.add_all_and_commit("fix: link the schema").unwrap();
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    let changelog = fs_err::read_to_string(repo.directory().join("CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("change the code"), "{changelog}");
+    assert!(changelog.contains("link the schema"), "{changelog}");
+}
+
 /// A repository of schemas, and a project released with it as the submodule
 /// `schemas`, to whose files the package `app` links.
 #[cfg(unix)]

@@ -1053,7 +1053,7 @@ fn are_changed_files_in_package(
         return true;
     };
     let changed_files = repository.files_of_current_commit().and_then(|mut files| {
-        linked_submodules.add_changed_files(&mut files)?;
+        linked_submodules.add_changed_files(&mut files, &package_files)?;
         Ok(files)
     });
     let Ok(changed_files) = changed_files.inspect_err(|e| {

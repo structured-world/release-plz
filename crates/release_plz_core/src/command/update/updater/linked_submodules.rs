@@ -141,10 +141,12 @@ impl<'a> LinkedSubmodules<'a> {
     }
 
     /// Add to `changed_files`, those of the checked-out commit, the files that
-    /// differ in each submodule the commit moves.
+    /// differ in each submodule the commit moves, and those of `package_files`
+    /// that a changed link of the submodule leads to.
     pub(super) fn add_changed_files(
         &self,
         changed_files: &mut HashSet<Utf8PathBuf>,
+        package_files: &HashSet<Utf8PathBuf>,
     ) -> anyhow::Result<()> {
         for path in &self.paths {
             if !changed_files.contains(path) {
@@ -164,21 +166,51 @@ impl<'a> LinkedSubmodules<'a> {
                 None => vec!["ls-tree", "-r", "--name-only", "-z", &new],
             };
             let files = git_in_dir(&submodule, &args)?;
-            changed_files.extend(files.split_terminator('\0').map(|file| path.join(file)));
+            for file in files.split_terminator('\0').map(|file| path.join(file)) {
+                // The package lists the files behind its links, not the links on
+                // the way to them.
+                if let Some(target) = self.link_target(&file) {
+                    changed_files.extend(
+                        package_files
+                            .iter()
+                            .filter(|packaged| packaged.starts_with(&target))
+                            .cloned(),
+                    );
+                }
+                changed_files.insert(file);
+            }
         }
         Ok(())
     }
 
-    /// The commit of the submodule at `path` that `revision` records, if any.
+    /// The file or directory of the repository the link at `path` leads to, if
+    /// `path` is a link in the current checkout.
+    fn link_target(&self, path: &Utf8Path) -> Option<Utf8PathBuf> {
+        let link = self.directory.join(path);
+        if !link.is_symlink() {
+            return None;
+        }
+        let target = fs_utils::canonicalize_utf8(&link).ok()?;
+        Some(target.strip_prefix(&self.directory).ok()?.to_path_buf())
+    }
+
+    /// The commit of the submodule at `path` that `revision` records, if any:
+    /// the path can be an ordinary file or directory there.
     fn recorded_commit(&self, revision: &str, path: &Utf8Path) -> Option<String> {
-        self.repository
+        let entry = self
+            .repository
             .git(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{revision}:{path}"),
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                revision,
+                "--",
+                path.as_str(),
             ])
-            .ok()
+            .ok()?;
+        // The entry is `<mode> <type> <id>\t<path>`.
+        let commit = entry.strip_prefix("160000 commit ")?.split_once('\t')?.0;
+        Some(commit.to_owned())
     }
 }
 
