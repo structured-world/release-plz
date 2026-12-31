@@ -561,6 +561,35 @@ fn update(
     Ok(())
 }
 
+/// Run git with `args` in `repo` to fetch from a remote of the checked-out
+/// `submodule`. As in [`update`], an error withholds the URLs of the remotes.
+pub(crate) fn fetch_from_remote(
+    repo: &Utf8Path,
+    submodule: &Utf8Path,
+    args: &[&str],
+) -> anyhow::Result<()> {
+    let mut command = git(repo);
+    command.args(args);
+    let withheld = || {
+        let mut remotes = git(submodule);
+        remotes.args(["config", "-z", "--get-regexp", r"^remote\..*\.url$"]);
+        let urls = run_optional(remotes, "reading the remotes").unwrap_or_else(|error| {
+            debug!("{error:#}");
+            None
+        });
+        urls.unwrap_or_default()
+            .split_terminator('\0')
+            .filter_map(|entry| Some(entry.split_once('\n')?.1.to_owned()))
+            .flat_map(|url| {
+                let rewritten = rewritten(submodule, &url, &[]);
+                std::iter::once(url).chain(rewritten)
+            })
+            .collect()
+    };
+    run_with(command, "git fetch of a submodule", withheld)?;
+    Ok(())
+}
+
 /// `url` as git's `url.<base>.insteadOf` rules rewrite it, when git can tell.
 fn rewritten(repo: &Utf8Path, url: &str, config: &[(&str, &str)]) -> Option<String> {
     let mut command = git(repo);

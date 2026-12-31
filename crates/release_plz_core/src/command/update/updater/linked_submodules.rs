@@ -8,12 +8,13 @@
 use std::collections::HashSet;
 
 use anyhow::Context as _;
-use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
+use cargo_metadata::camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use git_cmd::{Repo, git_in_dir};
 
 use crate::{
     fs_utils,
     package_compare::{PackageFiles, are_files_equal, is_generated_package_file},
+    submodules,
 };
 
 /// The submodules a package links to at the branch tip. Links into a submodule
@@ -22,6 +23,8 @@ pub(super) struct LinkedSubmodules<'a> {
     repository: &'a Repo,
     /// Canonical, as the targets of the links compare with it.
     directory: Utf8PathBuf,
+    /// The directory of the package, canonical too.
+    package: Utf8PathBuf,
     /// Paths relative to the repository, as Git reports them.
     paths: Vec<Utf8PathBuf>,
 }
@@ -34,36 +37,32 @@ impl<'a> LinkedSubmodules<'a> {
         let mut linked = Self {
             repository,
             directory,
+            package: fs_utils::canonicalize_utf8(package_path)?,
             paths: vec![],
         };
         // Listing the packaged files is slow: most repositories need not pay for it.
         if !repository.directory().join(".gitmodules").try_exists()? {
             return Ok(linked);
         }
-        let package = fs_utils::canonicalize_utf8(package_path)?;
         let submodules: Vec<_> = submodule_paths(repository)?
             .into_iter()
             // The files of a package inside a submodule are not links into it.
             // A package whose manifest links into one is there too: its path is
             // that of the resolved manifest. So no linked file is a manifest,
             // which Cargo rewrites when it publishes.
-            .filter(|path| !package.starts_with(linked.directory.join(path)))
+            .filter(|path| !linked.package.starts_with(linked.directory.join(path)))
             .collect();
         if submodules.is_empty() {
             return Ok(linked);
         }
-        let targets: Vec<_> = PackageFiles::default()
+        let sources: Vec<_> = PackageFiles::default()
             .get(package_path)?
             .iter()
-            // Cargo also lists files it generates, which do not exist here.
-            .filter_map(|file| fs_utils::canonicalize_utf8(&package_path.join(file)).ok())
+            .flat_map(|file| linked.sources(file))
             .collect();
         linked.paths = submodules
             .into_iter()
-            .filter(|path| {
-                let submodule = linked.directory.join(path);
-                targets.iter().any(|target| target.starts_with(&submodule))
-            })
+            .filter(|path| sources.iter().any(|source| source.starts_with(path)))
             .collect();
         Ok(linked)
     }
@@ -86,16 +85,19 @@ impl<'a> LinkedSubmodules<'a> {
                 continue;
             }
             // Unlike a checkout in the submodule, this fetches a missing commit.
-            self.repository
-                .git(&[
+            submodules::fetch_from_remote(
+                self.repository.directory(),
+                &submodule,
+                &[
                     "submodule",
                     "update",
                     "--quiet",
                     "--checkout",
                     "--",
                     path.as_str(),
-                ])
-                .with_context(|| format!("cannot check out submodule {path} at {recorded}"))?;
+                ],
+            )
+            .with_context(|| format!("cannot check out submodule {path} at {recorded}"))?;
             // Git skips an inactive submodule and still succeeds.
             anyhow::ensure!(
                 git_in_dir(&submodule, &["rev-parse", "HEAD"])? == recorded,
@@ -105,11 +107,10 @@ impl<'a> LinkedSubmodules<'a> {
         Ok(())
     }
 
-    /// Whether the linked files of two packages with the same `files` have the
-    /// same contents.
+    /// Whether the linked files among `files` have the same contents in the
+    /// package and in the `released` one, which has the same `files`.
     pub(super) fn are_files_equal(
         &self,
-        package: &Utf8Path,
         released: &Utf8Path,
         files: &[Utf8PathBuf],
     ) -> anyhow::Result<bool> {
@@ -122,31 +123,89 @@ impl<'a> LinkedSubmodules<'a> {
             }
             let released = released.join(file);
             // The submodules of a git-only release can be left empty on request.
-            if !released.exists() || !self.contains_target_of(&package.join(file)) {
+            if !released.exists() || !self.contain_any(&self.sources(file)) {
                 continue;
             }
-            if !are_files_equal(&package.join(file), &released)? {
+            if !are_files_equal(&self.package.join(file), &released)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn contains_target_of(&self, file: &Utf8Path) -> bool {
-        fs_utils::canonicalize_utf8(file).is_ok_and(|target| {
-            self.paths
-                .iter()
-                .any(|path| target.starts_with(self.directory.join(path)))
-        })
+    /// Add to `package_files` the links that lead from the packaged `files` to
+    /// their contents through a submodule: a change to one changes the package.
+    pub(super) fn add_links(
+        &self,
+        files: &[Utf8PathBuf],
+        package_files: &mut HashSet<Utf8PathBuf>,
+    ) {
+        if self.paths.is_empty() {
+            return;
+        }
+        for file in files {
+            let sources = self.sources(file);
+            if self.contain_any(&sources) {
+                package_files.extend(sources);
+            }
+        }
+    }
+
+    fn contain_any(&self, sources: &[Utf8PathBuf]) -> bool {
+        sources
+            .iter()
+            .any(|source| self.paths.iter().any(|path| source.starts_with(path)))
+    }
+
+    /// Where the contents of the packaged `file` come from in the current
+    /// checkout: each link on the way to them, and the file that holds them.
+    /// The paths are relative to the repository. Those outside it are left out.
+    fn sources(&self, file: &Utf8Path) -> Vec<Utf8PathBuf> {
+        // Cargo also lists files it generates, which do not exist here. A cycle
+        // of links, which the walk below would never leave, fails here too.
+        if fs_utils::canonicalize_utf8(&self.package.join(file)).is_err() {
+            return vec![];
+        }
+        let mut visited = vec![];
+        // `resolved` has no link in it, so its parent is that of the directory.
+        let mut resolved = self.package.clone();
+        let mut rest = file.to_path_buf();
+        loop {
+            let mut components = rest.components();
+            let Some(component) = components.next() else {
+                break;
+            };
+            let remaining = components.as_path().to_path_buf();
+            match component {
+                Utf8Component::CurDir => {}
+                Utf8Component::ParentDir => {
+                    resolved.pop();
+                }
+                Utf8Component::Prefix(_) | Utf8Component::RootDir | Utf8Component::Normal(_) => {
+                    resolved.push(component);
+                }
+            }
+            rest = match resolved.read_link_utf8() {
+                Ok(target) => {
+                    visited.push(resolved.clone());
+                    resolved.pop();
+                    target.join(remaining)
+                }
+                Err(_) => remaining,
+            };
+        }
+        visited.push(resolved);
+        visited
+            .iter()
+            .filter_map(|path| Some(path.strip_prefix(&self.directory).ok()?.to_path_buf()))
+            .collect()
     }
 
     /// Add to `changed_files`, those of the checked-out commit, the files that
-    /// differ in each submodule the commit moves, and those of `package_files`
-    /// that a changed link of the submodule leads to.
+    /// differ in each submodule the commit moves.
     pub(super) fn add_changed_files(
         &self,
         changed_files: &mut HashSet<Utf8PathBuf>,
-        package_files: &HashSet<Utf8PathBuf>,
     ) -> anyhow::Result<()> {
         for path in &self.paths {
             if !changed_files.contains(path) {
@@ -166,32 +225,9 @@ impl<'a> LinkedSubmodules<'a> {
                 None => vec!["ls-tree", "-r", "--name-only", "-z", &new],
             };
             let files = git_in_dir(&submodule, &args)?;
-            for file in files.split_terminator('\0').map(|file| path.join(file)) {
-                // The package lists the files behind its links, not the links on
-                // the way to them.
-                if let Some(target) = self.link_target(&file) {
-                    changed_files.extend(
-                        package_files
-                            .iter()
-                            .filter(|packaged| packaged.starts_with(&target))
-                            .cloned(),
-                    );
-                }
-                changed_files.insert(file);
-            }
+            changed_files.extend(files.split_terminator('\0').map(|file| path.join(file)));
         }
         Ok(())
-    }
-
-    /// The file or directory of the repository the link at `path` leads to, if
-    /// `path` is a link in the current checkout.
-    fn link_target(&self, path: &Utf8Path) -> Option<Utf8PathBuf> {
-        let link = self.directory.join(path);
-        if !link.is_symlink() {
-            return None;
-        }
-        let target = fs_utils::canonicalize_utf8(&link).ok()?;
-        Some(target.strip_prefix(&self.directory).ok()?.to_path_buf())
     }
 
     /// The commit of the submodule at `path` that `revision` records, if any:
@@ -225,8 +261,7 @@ fn fetch_missing_commit(submodule: &Utf8Path, commit: &str) -> anyhow::Result<()
         .find(|remote| *remote == "origin")
         .or_else(|| remotes.lines().next())
         .context("the submodule has no remote")?;
-    git_in_dir(submodule, &["fetch", "--quiet", remote, commit])?;
-    Ok(())
+    submodules::fetch_from_remote(submodule, submodule, &["fetch", "--quiet", remote, commit])
 }
 
 /// The paths of the submodules the current checkout records.

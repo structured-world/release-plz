@@ -861,7 +861,7 @@ impl Updater<'_> {
                 current_commit_hash,
                 local_package_files,
                 &linked_submodules,
-            ) {
+            )? {
                 diff.commits.push(Commit::new(
                     current_commit_hash.to_owned(),
                     commit.message()?,
@@ -1012,7 +1012,6 @@ fn check_package_equality(
         // The comparison above skips symlinks.
         Ok(equal
             && linked_submodules.are_files_equal(
-                package_path,
                 registry_package_path,
                 local_package_files.get(package_path)?,
             )?)
@@ -1043,26 +1042,26 @@ fn are_changed_files_in_package(
     hash: &str,
     package_files: &PackageFiles,
     linked_submodules: &LinkedSubmodules<'_>,
-) -> bool {
-    let Ok(package_files) =
-        get_package_files(package_path, repository, package_files).inspect_err(|e| {
-            debug!("failed to get package files at commit {hash}: {e:?}");
-        })
-    else {
+) -> anyhow::Result<bool> {
+    let packaged =
+        get_package_files(package_path, repository, package_files).and_then(|mut packaged| {
+            linked_submodules.add_links(package_files.get(package_path)?, &mut packaged);
+            Ok(packaged)
+        });
+    let Ok(packaged) = packaged.inspect_err(|e| {
+        debug!("failed to get package files at commit {hash}: {e:?}");
+    }) else {
         // `cargo package` can fail if the package doesn't contain a Cargo.toml file yet.
-        return true;
+        return Ok(true);
     };
-    let changed_files = repository.files_of_current_commit().and_then(|mut files| {
-        linked_submodules.add_changed_files(&mut files, &package_files)?;
-        Ok(files)
-    });
-    let Ok(changed_files) = changed_files.inspect_err(|e| {
+    let Ok(mut changed_files) = repository.files_of_current_commit().inspect_err(|e| {
         warn!("failed to get changed files of commit {hash}: {e:?}");
     }) else {
         // Assume that this commit contains changes to the package.
-        return true;
+        return Ok(true);
     };
-    !package_files.is_disjoint(&changed_files)
+    linked_submodules.add_changed_files(&mut changed_files)?;
+    Ok(!packaged.is_disjoint(&changed_files))
 }
 
 /// List the files Cargo packages in the current checkout, relative to the
