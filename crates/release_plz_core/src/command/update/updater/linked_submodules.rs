@@ -13,7 +13,7 @@ use git_cmd::{Repo, git_in_dir};
 
 use crate::{
     fs_utils,
-    package_compare::{PackageFiles, are_files_equal},
+    package_compare::{PackageFiles, are_files_equal, is_generated_package_file},
 };
 
 /// The submodules a package links to at the branch tip. Links into a submodule
@@ -93,6 +93,11 @@ impl<'a> LinkedSubmodules<'a> {
                     path.as_str(),
                 ])
                 .with_context(|| format!("cannot check out submodule {path} at {recorded}"))?;
+            // Git skips an inactive submodule and still succeeds.
+            anyhow::ensure!(
+                git_in_dir(&submodule, &["rev-parse", "HEAD"])? == recorded,
+                "submodule {path} is not at {recorded}, the commit to compare: check that it is active"
+            );
         }
         Ok(())
     }
@@ -109,6 +114,9 @@ impl<'a> LinkedSubmodules<'a> {
             return Ok(true);
         }
         for file in files {
+            if is_generated_package_file(file.as_str()) {
+                continue;
+            }
             let released = released.join(file);
             // The submodules of a git-only release can be left empty on request.
             if !released.exists() || !self.contains_target_of(&package.join(file)) {
@@ -142,12 +150,17 @@ impl<'a> LinkedSubmodules<'a> {
             let Some(new) = self.recorded_commit("HEAD", path) else {
                 continue;
             };
+            let submodule = self.repository.directory().join(path);
             let old = self.recorded_commit("HEAD^", path);
+            if let Some(old) = &old {
+                fetch_missing_commit(&submodule, old)
+                    .with_context(|| format!("cannot fetch commit {old} of submodule {path}"))?;
+            }
             let args = match &old {
                 Some(old) => vec!["diff", "--name-only", "-z", old, &new],
                 None => vec!["ls-tree", "-r", "--name-only", "-z", &new],
             };
-            let files = git_in_dir(&self.repository.directory().join(path), &args)?;
+            let files = git_in_dir(&submodule, &args)?;
             changed_files.extend(files.split_terminator('\0').map(|file| path.join(file)));
         }
         Ok(())
@@ -164,6 +177,21 @@ impl<'a> LinkedSubmodules<'a> {
             ])
             .ok()
     }
+}
+
+/// Fetch `commit` unless `submodule` has it, as a shallow one may not.
+fn fetch_missing_commit(submodule: &Utf8Path, commit: &str) -> anyhow::Result<()> {
+    if git_in_dir(submodule, &["cat-file", "-e", commit]).is_ok() {
+        return Ok(());
+    }
+    let remotes = git_in_dir(submodule, &["remote"])?;
+    let remote = remotes
+        .lines()
+        .find(|remote| *remote == "origin")
+        .or_else(|| remotes.lines().next())
+        .context("the submodule has no remote")?;
+    git_in_dir(submodule, &["fetch", "--quiet", remote, commit])?;
+    Ok(())
 }
 
 /// The paths of the submodules the current checkout records.
