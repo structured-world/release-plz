@@ -179,9 +179,16 @@ impl Repo {
         Ok(changed_files)
     }
 
-    /// Get files changed in the current commit
+    /// Get files changed in the current commit, moved submodules included even
+    /// when the configuration ignores them.
     pub fn files_of_current_commit(&self) -> anyhow::Result<HashSet<Utf8PathBuf>> {
-        let output = self.git(&["show", "--oneline", "--name-only", "--pretty=format:"])?;
+        let output = self.git(&[
+            "show",
+            "--oneline",
+            "--name-only",
+            "--ignore-submodules=none",
+            "--pretty=format:",
+        ])?;
         let changed_files = output
             .lines()
             .map(str::trim)

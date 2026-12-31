@@ -2311,6 +2311,332 @@ fn git_only_update_tolerates_unreachable_submodules_removed_since() {
     assert_git_only_patch_release_of(&temp_dir, &repo, "app/Cargo.toml");
 }
 
+/// Cargo packages what a symlink points to. When that is a file of a submodule,
+/// moving the submodule changes the package only if it changes that file.
+#[cfg(unix)]
+#[test]
+fn moving_a_submodule_releases_the_package_only_when_a_linked_file_changes() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+
+    move_schemas(
+        &schemas,
+        &repo,
+        "unrelated.txt",
+        "fix: take unrelated schemas",
+    );
+    // The updater compares lockfiles by dependency, not by content.
+    move_schemas(&schemas, &repo, "Cargo.lock", "fix: take a schema lockfile");
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert!(
+        repo.is_clean().is_ok(),
+        "an unrelated move is not a release"
+    );
+
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    // The package differs from the release at this commit too, but the commit
+    // itself changes none of its files.
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert_released_app_schema_only(&repo);
+}
+
+/// Git leaves a submodule configured to be ignored out of the files a commit
+/// changed. Its moves are still those of the package.
+#[cfg(unix)]
+#[test]
+fn moving_an_ignored_submodule_releases_the_package() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+    repo.git(&["config", "submodule.schemas.ignore", "all"])
+        .unwrap();
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert_released_app_schema_only(&repo);
+}
+
+/// A shallow submodule lacks the commits it moved from: they are fetched to
+/// tell which files a move changed.
+#[cfg(unix)]
+#[test]
+fn moving_a_shallow_submodule_attributes_only_moves_of_linked_files() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+    make_schemas_shallow(&schemas, &repo);
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert_released_app_schema_only(&repo);
+}
+
+/// Leave `repo`'s submodule with the commit it is at alone. Return the one it
+/// moved from.
+#[cfg(unix)]
+fn make_schemas_shallow(schemas: &Repo, repo: &Repo) -> String {
+    let previous = repo.git(&["rev-parse", "HEAD^:schemas"]).unwrap();
+    repo.git(&["submodule", "deinit", "-f", "schemas"]).unwrap();
+    fs_err::remove_dir_all(repo.directory().join(".git/modules/schemas")).unwrap();
+    // A plain local path would cause Git to ignore --depth.
+    let url = url::Url::from_directory_path(schemas.directory()).unwrap();
+    repo.git(&["config", "submodule.schemas.url", url.as_str()])
+        .unwrap();
+    repo.git(&[
+        ALLOW_FILE[0],
+        ALLOW_FILE[1],
+        "submodule",
+        "update",
+        "--init",
+        "--depth=1",
+        "--",
+        "schemas",
+    ])
+    .unwrap();
+    let checkout = repo.directory().join("schemas");
+    assert!(git_cmd::git_in_dir(&checkout, &["cat-file", "-e", &previous]).is_err());
+    previous
+}
+
+/// Git skips an inactive submodule and still succeeds. Its files would be
+/// those of another commit than the one compared.
+#[cfg(unix)]
+#[test]
+fn update_fails_when_a_linked_submodule_stays_at_another_commit() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    let previous = repo.git(&["rev-parse", "HEAD:schemas"]).unwrap();
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+    repo.git(&["config", "submodule.schemas.active", "false"])
+        .unwrap();
+
+    let output = git_only_update_cmd(&temp_dir, &repo).assert().failure();
+    let logs = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        logs.contains(&format!("submodule schemas is not at {previous}")),
+        "{logs}"
+    );
+}
+
+/// A packaged link can lead through another link in the submodule, to a file or
+/// to a directory. Pointing that one elsewhere changes the package.
+#[cfg(unix)]
+#[test]
+fn moving_a_submodule_releases_the_package_when_a_link_in_it_changes() {
+    for (link, old, new) in [
+        ("../schemas/current", "v1/app.txt", "v2/app.txt"),
+        ("../schemas/current/app.txt", "v1", "v2"),
+    ] {
+        let temp_dir = Utf8TempDir::new().unwrap();
+        let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+        for (version, content) in [("v1", "one\n"), ("v2", "two\n")] {
+            let directory = schemas.directory().join(version);
+            fs_err::create_dir(&directory).unwrap();
+            fs_err::write(directory.join("app.txt"), content).unwrap();
+        }
+        let current = schemas.directory().join("current");
+        std::os::unix::fs::symlink(old, &current).unwrap();
+        move_schemas(&schemas, &repo, "unrelated.txt", "chore: add versions");
+        let packaged = repo.directory().join("app/schema.txt");
+        fs_err::remove_file(&packaged).unwrap();
+        std::os::unix::fs::symlink(link, &packaged).unwrap();
+        repo.add_all_and_commit("chore: link the current schema")
+            .unwrap();
+        repo.git(&["tag", "-f", "v0.1.0"]).unwrap();
+
+        fs_err::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(new, &current).unwrap();
+        move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+        move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+
+        git_only_update_cmd(&temp_dir, &repo).assert().success();
+        assert_released_app_schema_only(&repo);
+    }
+}
+
+/// A link of the submodule that no packaged link leads through is not part of
+/// the package, even when it points to a file that is.
+#[cfg(unix)]
+#[test]
+fn moving_a_submodule_ignores_links_the_package_does_not_follow() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    let alias = schemas.directory().join("alias");
+    std::os::unix::fs::symlink("app.txt", &alias).unwrap();
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert_released_app_schema_only(&repo);
+}
+
+/// A packaged link can lead through one submodule into another. A move of
+/// either changes the package.
+#[cfg(unix)]
+#[test]
+fn moving_a_submodule_releases_the_package_linking_through_it_to_another() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    let versions = crate_repo(&temp_dir.path().join("versions"), "versions", "");
+    fs_err::write(versions.directory().join("v1.txt"), "one\n").unwrap();
+    fs_err::write(versions.directory().join("v2.txt"), "two\n").unwrap();
+    versions.add_all_and_commit("add versions").unwrap();
+    add_submodule(&repo, versions.directory(), "versions");
+    let current = schemas.directory().join("current");
+    std::os::unix::fs::symlink("../versions/v1.txt", &current).unwrap();
+    move_schemas(&schemas, &repo, "unrelated.txt", "chore: add versions");
+    let packaged = repo.directory().join("app/schema.txt");
+    fs_err::remove_file(&packaged).unwrap();
+    std::os::unix::fs::symlink("../schemas/current", &packaged).unwrap();
+    // The lockfile is no change to the package, and leaves the chain of links
+    // as the only way into `schemas`.
+    fs_err::remove_file(repo.directory().join("app/Cargo.lock")).unwrap();
+    repo.add_all_and_commit("chore: link the current schema")
+        .unwrap();
+    repo.git(&["tag", "-f", "v0.1.0"]).unwrap();
+
+    fs_err::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink("../versions/v2.txt", &current).unwrap();
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    move_schemas(&schemas, &repo, "later.txt", "fix: take later schemas");
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    assert_released_app_schema_only(&repo);
+}
+
+/// Which files a move changed is unknown without the commit it moved from. The
+/// error names no token its URL can carry.
+#[cfg(unix)]
+#[test]
+fn update_fails_when_the_commit_a_submodule_moved_from_cannot_be_fetched() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let (schemas, repo) = released_app_with_linked_schemas(temp_dir.path());
+    // Without the submodules of the release, only the move needs its commit.
+    fs_err::write(
+        repo.directory().join("release-plz.toml"),
+        "[workspace]\ngit_only = true\ngit_only_submodules = \"none\"\npublish = false\nsemver_check = false\n",
+    )
+    .unwrap();
+    fs_err::write(repo.directory().join("app/src/lib.rs"), "pub fn new() {}\n").unwrap();
+    move_schemas(&schemas, &repo, "app.txt", "fix: take the app schema");
+    let previous = make_schemas_shallow(&schemas, &repo);
+    git_cmd::git_in_dir(
+        &repo.directory().join("schemas"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "file:///missing/PATHSECRET/schemas",
+        ],
+    )
+    .unwrap();
+
+    let output = git_only_update_cmd(&temp_dir, &repo).assert().failure();
+    let logs = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        logs.contains(&format!(
+            "cannot fetch commit {previous} of submodule schemas"
+        )),
+        "{logs}"
+    );
+    assert!(logs.contains("<submodule URL>"), "{logs}");
+    assert!(!logs.contains("PATHSECRET"), "{logs}");
+}
+
+/// Before a linked submodule was added, its path can have been an ordinary
+/// directory: those commits record no commit to check out there.
+#[cfg(unix)]
+#[test]
+fn update_compares_commits_from_before_a_directory_became_a_linked_submodule() {
+    let temp_dir = Utf8TempDir::new().unwrap();
+    let schemas = crate_repo(&temp_dir.path().join("schemas"), "schemas", "");
+    fs_err::write(schemas.directory().join("app.txt"), "one\n").unwrap();
+    schemas.add_all_and_commit("add app schema").unwrap();
+    let repo = git_only_app(temp_dir.path(), "");
+    let directory = repo.directory().join("schemas");
+    fs_err::create_dir(&directory).unwrap();
+    fs_err::write(directory.join("old.txt"), "old\n").unwrap();
+    repo.add_all_and_commit("chore: add schemas").unwrap();
+    repo.tag_lightweight("v0.1.0").unwrap();
+    fs_err::write(repo.directory().join("src/lib.rs"), "pub fn new() {}\n").unwrap();
+    repo.add_all_and_commit("fix: change the code").unwrap();
+    repo.git(&["rm", "-r", "-q", "schemas"]).unwrap();
+    add_submodule(&repo, schemas.directory(), "schemas");
+    fs_err::create_dir(repo.directory().join("linked")).unwrap();
+    std::os::unix::fs::symlink(
+        "../schemas/app.txt",
+        repo.directory().join("linked/schema.txt"),
+    )
+    .unwrap();
+    repo.add_all_and_commit("fix: link the schema").unwrap();
+
+    git_only_update_cmd(&temp_dir, &repo).assert().success();
+    let changelog = fs_err::read_to_string(repo.directory().join("CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("change the code"), "{changelog}");
+    assert!(changelog.contains("link the schema"), "{changelog}");
+}
+
+/// A repository of schemas, and a project released with it as the submodule
+/// `schemas`, to whose files the package `app` links.
+#[cfg(unix)]
+fn released_app_with_linked_schemas(parent: &Utf8Path) -> (Repo, Repo) {
+    let schemas = crate_repo(&parent.join("schemas"), "schemas", "");
+    fs_err::write(schemas.directory().join("app.txt"), "one\n").unwrap();
+    fs_err::write(schemas.directory().join("Cargo.lock"), "one\n").unwrap();
+    schemas.add_all_and_commit("add app schema").unwrap();
+
+    let dir = parent.join("project");
+    fs_err::create_dir_all(dir.join("app/src")).unwrap();
+    fs_err::write(
+        dir.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    )
+    .unwrap();
+    fs_err::write(dir.join("app/src/lib.rs"), "").unwrap();
+    std::os::unix::fs::symlink("../schemas/app.txt", dir.join("app/schema.txt")).unwrap();
+    std::os::unix::fs::symlink("../schemas/Cargo.lock", dir.join("app/Cargo.lock")).unwrap();
+    fs_err::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"schemas\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs_err::write(
+        dir.join("release-plz.toml"),
+        "[workspace]\ngit_only = true\npublish = false\nsemver_check = false\n",
+    )
+    .unwrap();
+    let repo = Repo::init(&dir);
+    add_submodule(&repo, schemas.directory(), "schemas");
+    generate_lockfile(&dir);
+    repo.add_all_and_commit("chore: add app").unwrap();
+    repo.tag_lightweight("v0.1.0").unwrap();
+    (schemas, repo)
+}
+
+/// Change `file` in `schemas` and commit the move of `repo`'s submodule to it.
+#[cfg(unix)]
+fn move_schemas(schemas: &Repo, repo: &Repo, file: &str, message: &str) {
+    fs_err::write(schemas.directory().join(file), "two\n").unwrap();
+    schemas.add_all_and_commit("change schema").unwrap();
+    let commit = schemas.current_commit_hash().unwrap();
+    let checkout = repo.directory().join("schemas");
+    git_cmd::git_in_dir(&checkout, &["fetch", "-q", "origin"]).unwrap();
+    git_cmd::git_in_dir(&checkout, &["checkout", "-q", &commit]).unwrap();
+    repo.add_all_and_commit(message).unwrap();
+}
+
+/// `app` is released for the move that changed its linked schema alone.
+#[cfg(unix)]
+fn assert_released_app_schema_only(repo: &Repo) {
+    assert_patch_version(repo, "app/Cargo.toml");
+    let changelog = fs_err::read_to_string(repo.directory().join("app/CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("take the app schema"), "{changelog}");
+    assert!(!changelog.contains("unrelated schemas"), "{changelog}");
+    assert!(!changelog.contains("later schemas"), "{changelog}");
+}
+
 /// The working copy already holds the submodule's history: it is checked out
 /// from there, so an unreachable remote, or one needing credentials only the
 /// working copy's own fetch had, does not matter.

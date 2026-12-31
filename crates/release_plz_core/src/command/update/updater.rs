@@ -35,11 +35,14 @@ use crate::{
     version::{NextVersionFromDiff as _, patch_increment},
 };
 
+use linked_submodules::LinkedSubmodules;
+
 use super::{
     PackagesUpdate, package_dependencies::PackageDependencies as _, update_request::UpdateRequest,
 };
 
 mod history;
+mod linked_submodules;
 
 static SEMVER_CHECK_LOG_ONCE: Once = Once::new();
 
@@ -772,7 +775,9 @@ impl Updater<'_> {
         if let Some((released_package, _)) = released {
             set_registry_version(package, &released_package.package.version, diff);
         }
-        let paths = PackagePaths::new(package_path, package)?;
+        let linked_submodules = LinkedSubmodules::new(repository, package_path)
+            .context("cannot determine the submodules the package links to")?;
+        let paths = PackagePaths::new(package_path, package, &linked_submodules)?;
         let max_analyze_commits = released
             .is_none()
             .then(|| self.req.max_analyze_commits())
@@ -809,6 +814,7 @@ impl Updater<'_> {
                 continue;
             }
             checkout_commit(repository, current_commit_hash)?;
+            linked_submodules.follow_checkout()?;
             // Equality and changed-file checks inspect the same snapshot.
             let local_package_files = checkout_package_files.files_at(index);
             if let Some((released_package, released_path)) = released {
@@ -819,6 +825,7 @@ impl Updater<'_> {
                     released_path,
                     local_package_files,
                     &released_package_files,
+                    &linked_submodules,
                 )
                 .with_context(|| {
                     format!(
@@ -853,7 +860,8 @@ impl Updater<'_> {
                 repository,
                 current_commit_hash,
                 local_package_files,
-            ) {
+                &linked_submodules,
+            )? {
                 diff.commits.push(Commit::new(
                     current_commit_hash.to_owned(),
                     commit.message()?,
@@ -864,6 +872,7 @@ impl Updater<'_> {
             repository
                 .checkout_head()
                 .context("can't checkout head to compare dependencies")?;
+            linked_submodules.follow_checkout()?;
         }
         // A simplified walk can visit an ancestor before the equal snapshot that
         // prunes it. Make the final decision with every discovered boundary,
@@ -991,6 +1000,7 @@ fn check_package_equality(
     registry_package_path: &Utf8Path,
     local_package_files: &PackageFiles,
     released_package_files: &PackageFiles,
+    linked_submodules: &LinkedSubmodules<'_>,
 ) -> anyhow::Result<bool> {
     let packages_equal = crate::package_compare::are_packages_equal_cached(
         package_path,
@@ -998,6 +1008,14 @@ fn check_package_equality(
         local_package_files,
         released_package_files,
     )
+    .and_then(|equal| {
+        // The comparison above skips symlinks.
+        Ok(equal
+            && linked_submodules.are_files_equal(
+                registry_package_path,
+                local_package_files.get(package_path)?,
+            )?)
+    })
     .context("cannot compare packages");
     // Most historical snapshots already differ in their packaged files.
     // Read README metadata only when that comparison cannot decide equality
@@ -1023,22 +1041,27 @@ fn are_changed_files_in_package(
     repository: &Repo,
     hash: &str,
     package_files: &PackageFiles,
-) -> bool {
-    let Ok(package_files) =
-        get_package_files(package_path, repository, package_files).inspect_err(|e| {
-            debug!("failed to get package files at commit {hash}: {e:?}");
-        })
-    else {
+    linked_submodules: &LinkedSubmodules<'_>,
+) -> anyhow::Result<bool> {
+    let packaged =
+        get_package_files(package_path, repository, package_files).and_then(|mut packaged| {
+            linked_submodules.add_links(package_files.get(package_path)?, &mut packaged);
+            Ok(packaged)
+        });
+    let Ok(packaged) = packaged.inspect_err(|e| {
+        debug!("failed to get package files at commit {hash}: {e:?}");
+    }) else {
         // `cargo package` can fail if the package doesn't contain a Cargo.toml file yet.
-        return true;
+        return Ok(true);
     };
-    let Ok(changed_files) = repository.files_of_current_commit().inspect_err(|e| {
+    let Ok(mut changed_files) = repository.files_of_current_commit().inspect_err(|e| {
         warn!("failed to get changed files of commit {hash}: {e:?}");
     }) else {
         // Assume that this commit contains changes to the package.
-        return true;
+        return Ok(true);
     };
-    !package_files.is_disjoint(&changed_files)
+    linked_submodules.add_changed_files(&mut changed_files)?;
+    Ok(!packaged.is_disjoint(&changed_files))
 }
 
 /// List the files Cargo packages in the current checkout, relative to the
@@ -1155,13 +1178,20 @@ struct PackagePaths {
     /// The canonical target of the README configured in `Cargo.toml`, when it
     /// exists: it can live outside the package directory.
     readme: Option<Utf8PathBuf>,
+    /// The submodules the package links to.
+    submodules: Vec<Utf8PathBuf>,
 }
 
 impl PackagePaths {
-    fn new(package_path: &Utf8Path, package: &Package) -> anyhow::Result<Self> {
+    fn new(
+        package_path: &Utf8Path,
+        package: &Package,
+        linked_submodules: &LinkedSubmodules<'_>,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             package: package_path.to_path_buf(),
             readme: crate::local_readme_override(package, package_path)?,
+            submodules: linked_submodules.absolute_paths(),
         })
     }
 
@@ -1169,6 +1199,7 @@ impl PackagePaths {
     fn all(&self) -> Vec<&Utf8Path> {
         std::iter::once(self.package.as_path())
             .chain(self.readme.as_deref())
+            .chain(self.submodules.iter().map(Utf8PathBuf::as_path))
             .collect()
     }
 }

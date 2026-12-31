@@ -387,7 +387,7 @@ pub(crate) fn existing_readme_path(
     Some(readme_path)
 }
 
-fn are_files_equal(first: &Utf8Path, second: &Utf8Path) -> anyhow::Result<bool> {
+pub(crate) fn are_files_equal(first: &Utf8Path, second: &Utf8Path) -> anyhow::Result<bool> {
     const BUFFER_SIZE: usize = 8192;
     let mut first = fs_err::File::open(first)?;
     let mut second = fs_err::File::open(second)?;
