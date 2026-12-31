@@ -79,6 +79,11 @@ impl<'a> RetainedChanges<'a> {
             relative_paths: PackagePaths {
                 package: relativize(&paths.package)?,
                 readme: paths.readme.as_deref().map(relativize).transpose()?,
+                submodules: paths
+                    .submodules
+                    .iter()
+                    .map(|path| relativize(path))
+                    .collect::<anyhow::Result<_>>()?,
             },
             released: None,
             package_files: None,
@@ -254,7 +259,11 @@ impl<'a> RetainedChanges<'a> {
                 .all(|component| components.next() == Some(component.as_bytes()));
         };
         let path = Utf8Path::new(path);
-        let PackagePaths { package, readme } = &self.relative_paths;
+        let PackagePaths {
+            package,
+            readme,
+            submodules,
+        } = &self.relative_paths;
         // Package equality ignores the contents of every `Cargo.lock` and
         // `Cargo.toml.orig`. It also ignores `.cargo_vcs_info.json` at the package
         // root; nested copies are ordinary packaged files.
@@ -265,7 +274,8 @@ impl<'a> RetainedChanges<'a> {
         if is_ignored {
             return false;
         }
-        if readme.as_deref() == Some(path) {
+        // The walk kept a commit that moves a submodule only if a linked file changed.
+        if readme.as_deref() == Some(path) || submodules.iter().any(|submodule| submodule == path) {
             return true;
         }
         match &self.package_files {
@@ -287,6 +297,7 @@ mod tests {
         let paths = PackagePaths {
             package: repo.directory().join(&package),
             readme: Some(repo.directory().join("README.md")),
+            submodules: vec![],
         };
         let head = repo.current_commit_hash().unwrap();
         let mut retained = RetainedChanges::new(&repo, &head, &[], &paths).unwrap();
@@ -336,6 +347,7 @@ mod tests {
         let paths = PackagePaths {
             package: repo.directory().to_path_buf(),
             readme: None,
+            submodules: vec![],
         };
         let graph = repo
             .parents_at_paths(changed, &[], &paths.all(), None)
